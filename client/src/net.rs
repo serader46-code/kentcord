@@ -16,6 +16,13 @@ pub enum Cmd {
     LoadMessages { channel_id: i64, before: Option<i64> },
     Send { channel_id: i64, content: String, kind: &'static str },
     UploadFile { channel_id: i64, path: std::path::PathBuf },
+    SetAvatar(std::path::PathBuf),
+    RemoveAvatar,
+    SetBio(String),
+    GetUser(i64),
+    CallDecline(i64),
+    OpenFile { attachment_id: i64, name: String, mime: String },
+    LoadLocal { key: String, path: std::path::PathBuf },
     UploadRgba { channel_id: i64, w: usize, h: usize, rgba: Vec<u8> },
     LoadState,
     LoadServer(i64),
@@ -40,6 +47,8 @@ pub enum Cmd {
 
 #[derive(Clone, Copy)]
 pub enum FetchMode {
+    Avatar, // square, 128px
+    Wallpaper, // background, up to 1600px
     Thumb, // screenshot preview
     Gif,   // animated, small
     Still, // first frame only (gif picker)
@@ -60,6 +69,8 @@ pub enum Ev {
     Search(Vec<UserInfo>),
     DmOpened { channel_id: i64, call: bool },
     ServerCreated(i64),
+    UserProfile(Profile),
+    Uploading(i32),
     Messages { channel_id: i64, msgs: Vec<Msg>, older: bool },
     Server(ServerEv),
     Gifs(Vec<GifItem>),
@@ -204,18 +215,97 @@ async fn handle(sh: Arc<Shared>, cmd: Cmd) {
             sh.ws_json(serde_json::json!({"t":"send","channel_id":channel_id,"content":content,"kind":kind}));
         }
         Cmd::UploadFile { channel_id, path } => {
-            let res = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+            sh.emit(Ev::Uploading(1));
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+            let res = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, &'static str, String), String> {
                 let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-                if meta.len() > 30 * 1024 * 1024 {
-                    return Err("файл слишком большой".into());
+                let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                let is_img = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp");
+                if is_img && meta.len() <= 40 * 1024 * 1024 {
+                    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                    if let Ok(img) = image::load_from_memory(&bytes) {
+                        let out = compress(img)?;
+                        let stem = name.rsplit_once('.').map(|x| x.0).unwrap_or(&name).to_string();
+                        return Ok((out, "image", format!("{stem}.jpg")));
+                    }
+                }
+                if meta.len() > 10 * 1024 * 1024 {
+                    return Err("файл больше 10 МБ".into());
                 }
                 let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                let img = image::load_from_memory(&bytes).map_err(|_| "это не картинка".to_string())?;
-                compress(img)
+                let kind = if ext == "gif" { "image" } else { "file" };
+                Ok((bytes, kind, name))
             })
             .await
             .unwrap_or_else(|_| Err("ошибка".into()));
             upload_and_send(&sh, channel_id, res).await;
+            sh.emit(Ev::Uploading(-1));
+        }
+        Cmd::SetAvatar(path) => {
+            let res = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                let img = image::load_from_memory(&bytes).map_err(|_| "это не картинка".to_string())?;
+                // square center crop, 256px
+                let s = img.width().min(img.height());
+                let img = img.crop_imm((img.width() - s) / 2, (img.height() - s) / 2, s, s).resize_exact(256, 256, image::imageops::FilterType::Triangle);
+                let mut out = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 88).encode_image(&img.to_rgb8()).map_err(|e| e.to_string())?;
+                Ok(out)
+            })
+            .await
+            .unwrap_or_else(|_| Err("ошибка".into()));
+            match res {
+                Ok(data) => match upload_raw(&sh, data, "avatar.jpg").await {
+                    Ok(id) => match post(&sh, "/api/me/profile", serde_json::json!({"avatar_id": id})).await {
+                        Ok(_) => sh.emit(Ev::Info("Аватарка обновлена".into())),
+                        Err(e) => sh.emit(Ev::Error(e)),
+                    },
+                    Err(e) => sh.emit(Ev::Error(e)),
+                },
+                Err(e) => sh.emit(Ev::Error(e)),
+            }
+        }
+        Cmd::RemoveAvatar => {
+            if let Err(e) = post(&sh, "/api/me/profile", serde_json::json!({"avatar_id": 0})).await {
+                sh.emit(Ev::Error(e));
+            }
+        }
+        Cmd::SetBio(bio) => match post(&sh, "/api/me/profile", serde_json::json!({"bio": bio})).await {
+            Ok(_) => sh.emit(Ev::Info("Описание сохранено".into())),
+            Err(e) => sh.emit(Ev::Error(e)),
+        },
+        Cmd::GetUser(id) => {
+            if let Ok(p) = get_json::<Profile>(&sh, &format!("{}/api/users/{id}", sh.base())).await {
+                sh.emit(Ev::UserProfile(p));
+            }
+        }
+        Cmd::CallDecline(ch) => sh.ws_json(serde_json::json!({"t":"call_decline","channel_id":ch})),
+        Cmd::OpenFile { attachment_id, name, mime } => {
+            sh.emit(Ev::Info(format!("Скачиваю {name}…")));
+            let r = sh.http.get(format!("{}/api/attachments/{attachment_id}", sh.base())).bearer_auth(sh.token()).send().await;
+            match r {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(b) = resp.bytes().await {
+                        let dir = downloads_dir();
+                        let _ = std::fs::create_dir_all(&dir);
+                        let safe: String = name.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+                        let path = dir.join(if safe.is_empty() { format!("file_{attachment_id}") } else { safe });
+                        if std::fs::write(&path, &b).is_ok() {
+                            crate::platform::open_file(&path, &mime);
+                            #[cfg(not(target_os = "android"))]
+                            sh.emit(Ev::Info(format!("Сохранено в {}", path.display())));
+                        }
+                    }
+                }
+                _ => sh.emit(Ev::Error("файл не скачался (возможно, удалён)".into())),
+            }
+        }
+        Cmd::LoadLocal { key, path } => {
+            let data = tokio::task::spawn_blocking(move || std::fs::read(&path).ok().and_then(|b| decode(&b, FetchMode::Wallpaper)))
+                .await
+                .ok()
+                .flatten();
+            sh.emit(Ev::Image { key, data });
         }
         Cmd::UploadRgba { channel_id, w, h, rgba } => {
             let res = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
@@ -224,7 +314,7 @@ async fn handle(sh: Arc<Shared>, cmd: Cmd) {
             })
             .await
             .unwrap_or_else(|_| Err("ошибка".into()));
-            upload_and_send(&sh, channel_id, res).await;
+            upload_and_send(&sh, channel_id, res.map(|d| (d, "image", "screenshot.jpg".to_string()))).await;
         }
         Cmd::LoadState => load_state(&sh).await,
         Cmd::LoadServer(id) => {
@@ -343,9 +433,10 @@ async fn handle(sh: Arc<Shared>, cmd: Cmd) {
                 .await;
             if let Ok(resp) = r {
                 if let Ok(b) = resp.bytes().await {
-                    let path = std::env::temp_dir().join(format!("kentcord_{id}.jpg"));
+                    let path = downloads_dir().join(format!("kentcord_{id}.jpg"));
+                    let _ = std::fs::create_dir_all(downloads_dir());
                     if std::fs::write(&path, &b).is_ok() {
-                        open_path(&path);
+                        crate::platform::open_file(&path, "image/jpeg");
                     }
                 }
             }
@@ -357,13 +448,18 @@ async fn handle(sh: Arc<Shared>, cmd: Cmd) {
     }
 }
 
-fn open_path(p: &std::path::Path) {
-    #[cfg(windows)]
-    let _ = std::process::Command::new("explorer").arg(p).spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(p).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+fn downloads_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        crate::platform::cache_dir().join("downloads")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(|h| std::path::PathBuf::from(h).join("Downloads").join("Kentcord"))
+            .unwrap_or_else(|| std::env::temp_dir().join("kentcord"))
+    }
 }
 
 /// Shrink any screenshot to <=1920px JPEG so it stays small in the DB.
@@ -383,28 +479,33 @@ fn compress(img: image::DynamicImage) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-async fn upload_and_send(sh: &Shared, channel_id: i64, data: Result<Vec<u8>, String>) {
-    let data = match data {
+async fn upload_raw(sh: &Shared, data: Vec<u8>, name: &str) -> Result<i64, String> {
+    let url = reqwest::Url::parse_with_params(&format!("{}/api/attachments", sh.base()), &[("name", name)]).map_err(|e| e.to_string())?;
+    let r = sh
+        .http
+        .post(url)
+        .bearer_auth(sh.token())
+        .header("content-type", "application/octet-stream")
+        .timeout(Duration::from_secs(300))
+        .body(data)
+        .send()
+        .await
+        .map_err(|e| format!("сеть: {e}"))?;
+    if !r.status().is_success() {
+        return Err(api_err(r).await);
+    }
+    let v: serde_json::Value = r.json().await.unwrap_or_default();
+    v["id"].as_i64().ok_or_else(|| "странный ответ сервера".to_string())
+}
+
+async fn upload_and_send(sh: &Shared, channel_id: i64, data: Result<(Vec<u8>, &'static str, String), String>) {
+    let (data, kind, name) = match data {
         Ok(d) => d,
         Err(e) => return sh.emit(Ev::Error(e)),
     };
-    let r = sh
-        .http
-        .post(format!("{}/api/attachments", sh.base()))
-        .bearer_auth(sh.token())
-        .header("content-type", "image/jpeg")
-        .body(data)
-        .send()
-        .await;
-    match r {
-        Ok(resp) if resp.status().is_success() => {
-            let v: serde_json::Value = resp.json().await.unwrap_or_default();
-            if let Some(id) = v["id"].as_i64() {
-                sh.ws_json(serde_json::json!({"t":"send","channel_id":channel_id,"kind":"image","attachment_id":id}));
-            }
-        }
-        Ok(resp) => sh.emit(Ev::Error(api_err(resp).await)),
-        Err(e) => sh.emit(Ev::Error(e.to_string())),
+    match upload_raw(sh, data, &name).await {
+        Ok(id) => sh.ws_json(serde_json::json!({"t":"send","channel_id":channel_id,"kind":kind,"attachment_id":id})),
+        Err(e) => sh.emit(Ev::Error(e)),
     }
 }
 
@@ -423,6 +524,16 @@ fn fit(img: image::DynamicImage, max_w: u32, max_h: u32) -> image::DynamicImage 
 fn decode(bytes: &[u8], mode: FetchMode) -> Option<Frames> {
     use image::AnimationDecoder;
     match mode {
+        FetchMode::Avatar => {
+            let img = image::load_from_memory(bytes).ok()?;
+            let s = img.width().min(img.height());
+            let img = img.crop_imm((img.width() - s) / 2, (img.height() - s) / 2, s, s).resize_exact(128, 128, image::imageops::FilterType::Triangle);
+            Some(Frames { frames: vec![(to_color(&img.to_rgba8()), 0)] })
+        }
+        FetchMode::Wallpaper => {
+            let img = fit(image::load_from_memory(bytes).ok()?, 1600, 1600);
+            Some(Frames { frames: vec![(to_color(&img.to_rgba8()), 0)] })
+        }
         FetchMode::Thumb => {
             let img = fit(image::load_from_memory(bytes).ok()?, 400, 300);
             Some(Frames { frames: vec![(to_color(&img.to_rgba8()), 0)] })
@@ -514,6 +625,7 @@ async fn ws_loop(sh: Arc<Shared>, gen: u64) {
                         m = r.next() => match m {
                             Some(Ok(Message::Text(t))) => {
                                 if let Ok(ev) = serde_json::from_str::<ServerEv>(t.as_str()) {
+                                    crate::notify::on_server_event(&ev);
                                     if !matches!(ev, ServerEv::Pong) { sh.emit(Ev::Server(ev)); }
                                 }
                             }

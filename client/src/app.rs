@@ -28,9 +28,39 @@ struct Config {
     #[serde(default)]
     theme: String,
     accent: Option<[u8; 3]>,
+    /// own colors: background, panels, accent, text
+    #[serde(default)]
+    custom: Option<[[u8; 3]; 4]>,
+    /// chat background: "" (plain), "gradient", "wallpaper"
+    #[serde(default)]
+    bg: String,
+    #[serde(default = "default_grad")]
+    grad: [[u8; 3]; 2],
+    #[serde(default)]
+    wallpaper: Option<String>,
+    #[serde(default = "default_dim")]
+    dim: f32,
+    #[serde(default)]
+    muted_channels: HashSet<i64>,
+    #[serde(default)]
+    muted_servers: HashSet<i64>,
+    #[serde(default)]
+    muted_users: HashSet<i64>,
+}
+
+fn default_grad() -> [[u8; 3]; 2] {
+    [[88, 101, 242], [235, 69, 158]]
+}
+fn default_dim() -> f32 {
+    0.55
 }
 
 pub static CONFIG_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Folder for config, wallpaper, downloads (Android: app's private files dir).
+pub fn data_dir() -> std::path::PathBuf {
+    config_path().parent().map(|p| p.to_path_buf()).unwrap_or_else(std::env::temp_dir)
+}
 
 fn config_path() -> std::path::PathBuf {
     if let Some(d) = CONFIG_DIR.get() {
@@ -92,10 +122,34 @@ fn th() -> Theme {
     *THEME.read().unwrap()
 }
 
-fn apply_theme(ctx: &egui::Context, name: &str, accent: Option<[u8; 3]>) {
-    let mut t = THEMES.iter().find(|(n, _)| *n == name).map(|x| x.1).unwrap_or(THEMES[0].1);
-    if let Some([r, g, b]) = accent {
-        t.accent = c(r, g, b);
+fn apply_theme(ctx: &egui::Context, cfg: &Config) {
+    let mut t = THEMES.iter().find(|(n, _)| *n == cfg.theme).map(|x| x.1).unwrap_or(THEMES[0].1);
+    if cfg.theme == "Своя" {
+        if let Some([bg, panel, acc, text]) = cfg.custom {
+            let bg = c(bg[0], bg[1], bg[2]);
+            let panel = c(panel[0], panel[1], panel[2]);
+            let text = c(text[0], text[1], text[2]);
+            let light = bg.r() as u32 + bg.g() as u32 + bg.b() as u32 > 384;
+            let toward = if light { Color32::BLACK } else { Color32::WHITE };
+            t = Theme {
+                light,
+                dark: mix(panel, Color32::BLACK, 0.25),
+                side: panel,
+                main: bg,
+                input: mix(bg, toward, 0.07),
+                hover: mix(panel, toward, 0.06),
+                selected: mix(panel, toward, 0.12),
+                text,
+                msg: mix(text, bg, 0.12),
+                muted: mix(text, bg, 0.45),
+                accent: c(acc[0], acc[1], acc[2]),
+            };
+        }
+    }
+    if let Some([r, g, b]) = cfg.accent {
+        if cfg.theme != "Своя" {
+            t.accent = c(r, g, b);
+        }
     }
     *THEME.write().unwrap() = t;
     style(ctx);
@@ -131,7 +185,7 @@ struct ImageCache {
 
 impl ImageCache {
     fn new() -> Self {
-        Self { map: HashMap::new(), tick: 0, cap: 40 }
+        Self { map: HashMap::new(), tick: 0, cap: 90 }
     }
     /// Returns texture + size for the current animation frame; requests download if missing.
     fn get(&mut self, key: &str, url: &str, auth: bool, mode: FetchMode, net: &CmdTx, now_ms: u64) -> Option<(egui::TextureId, Vec2, bool)> {
@@ -159,6 +213,23 @@ impl ImageCache {
             _ => None,
         }
     }
+    /// Same as `get` but for a file on this device (wallpaper).
+    fn get_local(&mut self, key: &str, path: &str, net: &CmdTx) -> Option<(egui::TextureId, Vec2)> {
+        self.tick += 1;
+        match self.map.get_mut(key) {
+            None => {
+                self.map.insert(key.to_string(), Img::Loading);
+                let _ = net.send(Cmd::LoadLocal { key: key.to_string(), path: path.into() });
+                None
+            }
+            Some(Img::Ready { frames, size, used, .. }) => {
+                *used = u64::MAX; // never evict the wallpaper
+                Some((frames[0].0.id(), *size))
+            }
+            _ => None,
+        }
+    }
+
     fn failed(&self, key: &str) -> bool {
         matches!(self.map.get(key), Some(Img::Failed))
     }
@@ -217,13 +288,45 @@ fn initial(name: &str) -> String {
     name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default()
 }
 
-/// Round avatar with first letter, optional online dot and speaking ring.
-fn paint_avatar(p: &egui::Painter, c: Pos2, r: f32, name: &str, online: Option<bool>, speaking: f32, ring_bg: Color32) {
+thread_local! {
+    /// user id -> loaded avatar texture (filled by App::sync_avatars)
+    static AV_TEX: std::cell::RefCell<HashMap<i64, egui::TextureId>> = Default::default();
+    /// users whose avatars were drawn this frame
+    static AV_WANT: std::cell::RefCell<HashSet<i64>> = Default::default();
+}
+
+fn circle_image(p: &egui::Painter, c: Pos2, r: f32, tex: egui::TextureId) {
+    let mut mesh = egui::Mesh::with_texture(tex);
+    let n = 40u32;
+    mesh.vertices.push(egui::epaint::Vertex { pos: c, uv: Pos2::new(0.5, 0.5), color: Color32::WHITE });
+    for i in 0..=n {
+        let a = i as f32 / n as f32 * std::f32::consts::TAU;
+        let (sn, cs) = a.sin_cos();
+        mesh.vertices.push(egui::epaint::Vertex { pos: c + Vec2::new(cs, sn) * r, uv: Pos2::new(0.5 + cs * 0.5, 0.5 + sn * 0.5), color: Color32::WHITE });
+    }
+    for i in 1..=n {
+        mesh.add_triangle(0, i, i + 1);
+    }
+    p.add(mesh);
+}
+
+/// Round avatar (picture or first letter), optional online dot and speaking ring.
+#[allow(clippy::too_many_arguments)]
+fn paint_avatar(p: &egui::Painter, c: Pos2, r: f32, uid: i64, name: &str, online: Option<bool>, speaking: f32, ring_bg: Color32) {
     if speaking > 0.0 {
         p.circle_stroke(c, r + 2.5, egui::Stroke::new(2.5_f32, GREEN.gamma_multiply(speaking)));
     }
-    p.circle_filled(c, r, name_color(name));
-    p.text(c, egui::Align2::CENTER_CENTER, initial(name), egui::FontId::proportional(r * 0.95), Color32::WHITE);
+    AV_WANT.with(|w| w.borrow_mut().insert(uid));
+    match AV_TEX.with(|m| m.borrow().get(&uid).copied()) {
+        Some(tex) => {
+            circle_image(p, c, r, tex);
+            p.circle_stroke(c, r, egui::Stroke::new(1.0_f32, ring_bg.gamma_multiply(0.5)));
+        }
+        None => {
+            p.circle_filled(c, r, name_color(name));
+            p.text(c, egui::Align2::CENTER_CENTER, initial(name), egui::FontId::proportional(r * 0.95), Color32::WHITE);
+        }
+    }
     if let Some(on) = online {
         let d = c + Vec2::splat(r * 0.72);
         let dr = (r * 0.3).max(4.0);
@@ -325,6 +428,7 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq)]
 enum MScreen {
     Root,
+    Settings,
     Channels(i64),
     Chat(i64),
 }
@@ -337,8 +441,16 @@ enum FTab {
     Add,
 }
 
+#[derive(Clone, Copy)]
+enum Pick {
+    Attach(i64),
+    Avatar,
+    Wallpaper,
+}
+
 enum Modal {
     None,
+    Profile(i64),
     CreateServer(String),
     CreateChannel { server: i64, name: String, voice: bool },
     ServerSettings(i64),
@@ -407,6 +519,17 @@ pub struct App {
     devices: (Vec<String>, Vec<String>),
     mic_test: bool,
     show_members: bool,
+    avatars: HashMap<i64, Option<i64>>,
+    profiles: HashMap<i64, Profile>,
+    profile_requested: HashSet<i64>,
+    bio_edit: Option<String>,
+    pick_tx: mpsc::Sender<(Pick, std::path::PathBuf)>,
+    pick_rx: mpsc::Receiver<(Pick, std::path::PathBuf)>,
+    #[allow(dead_code)]
+    picking: Option<Pick>,
+    uploading: i32,
+    call_started: Option<(i64, Instant)>,
+    wall_ver: u32,
 
     ftab: FTab,
     fsearch: String,
@@ -421,7 +544,7 @@ impl App {
         let (net, ev) = net::spawn(cc.egui_ctx.clone(), vin_tx);
         let audio = audio::Audio::new(net.clone(), vin_rx);
         let mut cfg = load_config();
-        apply_theme(&cc.egui_ctx, &cfg.theme, cfg.accent);
+        apply_theme(&cc.egui_ctx, &cfg);
         if let Some(v) = cfg.vad {
             audio.shared.set_vad(v);
         }
@@ -432,6 +555,8 @@ impl App {
             cfg.url = "https://kentcord.onrender.com".into();
         }
         let start = !cfg.token.is_empty();
+        let (pick_tx, pick_rx) = mpsc::channel();
+        *audio.shared.muted_users.lock().unwrap() = cfg.muted_users.clone();
         let app = App {
             net,
             ev,
@@ -480,12 +605,176 @@ impl App {
             fsearch_sent: String::new(),
             fsearch_at: Instant::now(),
             fresults: vec![],
+            avatars: HashMap::new(),
+            profiles: HashMap::new(),
+            profile_requested: HashSet::new(),
+            bio_edit: None,
+            pick_tx,
+            pick_rx,
+            picking: None,
+            uploading: 0,
+            call_started: None,
+            wall_ver: 0,
             cfg,
         };
         if start {
             let _ = app.net.send(Cmd::Start { url: app.cfg.url.clone(), token: app.cfg.token.clone() });
         }
         app
+    }
+
+    fn set_avatar(&mut self, uid: i64, avatar: Option<i64>) {
+        if self.avatars.get(&uid) != Some(&avatar) {
+            AV_TEX.with(|m| m.borrow_mut().remove(&uid));
+        }
+        self.avatars.insert(uid, avatar);
+        if let Some(me) = self.me.as_mut() {
+            if me.id == uid {
+                me.avatar = avatar;
+            }
+        }
+    }
+
+    /// Give the notification center what it needs to decide what to notify about.
+    fn sync_notify(&self) {
+        let mut dms = HashMap::new();
+        if let Some(h) = &self.home {
+            for d in &h.dms {
+                dms.insert(d.channel_id, (d.user.id, d.user.username.clone()));
+            }
+        }
+        let mut cs = HashMap::new();
+        for d in self.servers.values() {
+            for c in &d.channels {
+                cs.insert(c.id, (d.id, c.name.clone(), d.name.clone()));
+            }
+        }
+        let (mc, ms) = (self.cfg.muted_channels.clone(), self.cfg.muted_servers.clone());
+        crate::notify::update(|s| {
+            s.dms = dms;
+            s.channel_server = cs;
+            s.muted_channels = mc;
+            s.muted_servers = ms;
+        });
+    }
+
+    /// Load avatar pictures for users drawn last frame.
+    fn sync_avatars(&mut self) {
+        let want: Vec<i64> = AV_WANT.with(|w| w.borrow_mut().drain().collect());
+        for uid in want {
+            match self.avatars.get(&uid).copied().flatten() {
+                Some(aid) => {
+                    let url = format!("{}/api/attachments/{aid}", self.cfg.url);
+                    if let Some((tex, _, _)) = self.images.get(&format!("av:{aid}"), &url, true, FetchMode::Avatar, &self.net, 0) {
+                        AV_TEX.with(|m| m.borrow_mut().insert(uid, tex));
+                    }
+                }
+                None => {
+                    AV_TEX.with(|m| m.borrow_mut().remove(&uid));
+                }
+            }
+        }
+    }
+
+    fn pick(&mut self, p: Pick) {
+        #[cfg(target_os = "android")]
+        {
+            self.picking = Some(p);
+            crate::platform::pick_file(!matches!(p, Pick::Attach(_)));
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let tx = self.pick_tx.clone();
+            std::thread::spawn(move || {
+                let mut d = rfd::FileDialog::new();
+                if !matches!(p, Pick::Attach(_)) {
+                    d = d.add_filter("Картинки", &["png", "jpg", "jpeg", "webp", "bmp"]);
+                }
+                if let Some(path) = d.pick_file() {
+                    let _ = tx.send((p, path));
+                }
+            });
+        }
+    }
+
+    fn poll_picks(&mut self) {
+        #[cfg(target_os = "android")]
+        if let Some(p) = self.picking {
+            if let Some(path) = crate::platform::take_picked() {
+                self.picking = None;
+                let _ = self.pick_tx.send((p, path));
+            }
+        }
+        while let Ok((p, path)) = self.pick_rx.try_recv() {
+            match p {
+                Pick::Attach(ch) => {
+                    let _ = self.net.send(Cmd::UploadFile { channel_id: ch, path });
+                }
+                Pick::Avatar => {
+                    let _ = self.net.send(Cmd::SetAvatar(path));
+                }
+                Pick::Wallpaper => {
+                    let ext = path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "jpg".into());
+                    let dst = data_dir().join(format!("wallpaper.{ext}"));
+                    let _ = std::fs::create_dir_all(data_dir());
+                    if std::fs::copy(&path, &dst).is_ok() {
+                        self.cfg.wallpaper = Some(dst.to_string_lossy().to_string());
+                        self.cfg.bg = "wallpaper".into();
+                        self.wall_ver += 1;
+                        save_config(&self.cfg);
+                    } else {
+                        self.toast("не удалось сохранить обои", false);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Chat background: plain color, gradient or wallpaper with dimming.
+    fn paint_bg(&mut self, ui: &egui::Ui) {
+        let rect = ui.max_rect();
+        let p = ui.painter();
+        match self.cfg.bg.as_str() {
+            "gradient" => {
+                let [a, b] = self.cfg.grad;
+                let (ca, cb) = (c(a[0], a[1], a[2]), c(b[0], b[1], b[2]));
+                let mut mesh = egui::Mesh::default();
+                let i = mesh.vertices.len() as u32;
+                for (pos, col) in [(rect.left_top(), ca), (rect.right_top(), mix(ca, cb, 0.35)), (rect.right_bottom(), cb), (rect.left_bottom(), mix(ca, cb, 0.65))] {
+                    mesh.colored_vertex(pos, col);
+                }
+                mesh.add_triangle(i, i + 1, i + 2);
+                mesh.add_triangle(i, i + 2, i + 3);
+                p.add(mesh);
+                p.rect_filled(rect, 0.0, th().main.gamma_multiply(self.cfg.dim));
+            }
+            "wallpaper" => {
+                let path = self.cfg.wallpaper.clone().unwrap_or_default();
+                let key = format!("wall:{}:{}", self.wall_ver, path);
+                match self.images.get_local(&key, &path, &self.net) {
+                    Some((tex, size)) => {
+                        // cover-crop
+                        let ra = rect.width() / rect.height();
+                        let ia = size.x / size.y;
+                        let uv = if ia > ra {
+                            let w = ra / ia;
+                            Rect::from_min_max(Pos2::new(0.5 - w / 2.0, 0.0), Pos2::new(0.5 + w / 2.0, 1.0))
+                        } else {
+                            let h = ia / ra;
+                            Rect::from_min_max(Pos2::new(0.0, 0.5 - h / 2.0), Pos2::new(1.0, 0.5 + h / 2.0))
+                        };
+                        p.image(tex, rect, uv, Color32::WHITE);
+                        p.rect_filled(rect, 0.0, th().main.gamma_multiply(self.cfg.dim));
+                    }
+                    None => {
+                        p.rect_filled(rect, 0.0, th().main);
+                    }
+                }
+            }
+            _ => {
+                p.rect_filled(rect, 0.0, th().main);
+            }
+        }
     }
 
     fn toast(&mut self, s: impl Into<String>, ok: bool) {
@@ -544,6 +833,13 @@ impl App {
                 Some(s) => MScreen::Channels(s),
                 None => MScreen::Root,
             },
+            MScreen::Settings => {
+                if self.mic_test {
+                    self.set_mic_test(false);
+                }
+                save_config(&self.cfg);
+                MScreen::Root
+            }
             _ => MScreen::Root,
         };
         self.touch_nav();
@@ -642,11 +938,26 @@ impl App {
                 Ev::ServerDetail(d) => {
                     for m in &d.members {
                         self.names.insert(m.id, m.username.clone());
+                        self.avatars.insert(m.id, m.avatar);
                     }
                     self.servers.insert(d.id, d);
+                    self.sync_notify();
                 }
                 Ev::ServerGone(id) => self.drop_server(id),
-                Ev::Search(v) => self.fresults = v,
+                Ev::Search(v) => {
+                    for u in &v {
+                        self.avatars.insert(u.id, u.avatar);
+                    }
+                    self.fresults = v
+                }
+                Ev::UserProfile(p) => {
+                    self.set_avatar(p.id, p.avatar);
+                    if p.id == self.my_id() && self.bio_edit.is_none() {
+                        self.bio_edit = Some(p.bio.clone());
+                    }
+                    self.profiles.insert(p.id, p);
+                }
+                Ev::Uploading(d) => self.uploading = (self.uploading + d).max(0),
                 Ev::DmOpened { channel_id, call } => {
                     self.open_dm_channel(channel_id);
                     if call {
@@ -660,6 +971,9 @@ impl App {
                 Ev::Messages { channel_id, msgs, older } => {
                     self.loading.remove(&channel_id);
                     self.has_more.insert(channel_id, msgs.len() >= 50);
+                    for m in &msgs {
+                        self.avatars.insert(m.user_id, m.avatar);
+                    }
                     let list = self.messages.entry(channel_id).or_default();
                     if older {
                         let mut m = msgs;
@@ -683,6 +997,11 @@ impl App {
     fn apply_state(&mut self, h: HomeState) {
         for u in h.friends.iter().chain(&h.incoming).chain(&h.outgoing).chain(h.dms.iter().map(|d| &d.user)) {
             self.names.insert(u.id, u.username.clone());
+            self.avatars.insert(u.id, u.avatar);
+        }
+        self.avatars.insert(h.user.id, h.user.avatar);
+        if self.profile_requested.insert(h.user.id) {
+            let _ = self.net.send(Cmd::GetUser(h.user.id));
         }
         self.names.insert(h.user.id, h.user.username.clone());
         self.me = Some(h.user.clone());
@@ -697,6 +1016,7 @@ impl App {
         for g in gone {
             self.drop_server(g);
         }
+        self.sync_notify();
     }
 
     fn drop_server(&mut self, id: i64) {
@@ -715,7 +1035,7 @@ impl App {
         let in_it = match self.mstack {
             MScreen::Channels(s) => s == id,
             MScreen::Chat(c) => self.chat_meta(c).server.is_none() && !self.home.as_ref().is_some_and(|h| h.dms.iter().any(|d| d.channel_id == c)),
-            MScreen::Root => false,
+            MScreen::Root | MScreen::Settings => false,
         };
         if in_it {
             self.mstack = MScreen::Root;
@@ -728,6 +1048,7 @@ impl App {
                 self.online = online.iter().map(|u| u.id).collect();
                 for u in &online {
                     self.names.insert(u.id, u.username.clone());
+                    self.avatars.insert(u.id, u.avatar);
                 }
                 self.names.insert(user.id, user.username.clone());
                 self.me = Some(user);
@@ -750,6 +1071,7 @@ impl App {
             }
             ServerEv::Message { message } => {
                 self.names.insert(message.user_id, message.username.clone());
+                self.avatars.insert(message.user_id, message.avatar);
                 let ch = message.channel_id;
                 let mine = message.user_id == self.my_id();
                 if self.current_chat() != Some(ch) && !mine {
@@ -792,6 +1114,18 @@ impl App {
             }
             ServerEv::ServerChanged { server_id } => {
                 let _ = self.net.send(Cmd::LoadServer(server_id));
+            }
+            ServerEv::Profile { user } => {
+                self.names.insert(user.id, user.username.clone());
+                self.set_avatar(user.id, user.avatar);
+                self.profiles.insert(user.id, user);
+            }
+            ServerEv::CallDeclined { channel_id, user_id } => {
+                if self.my_voice == Some(channel_id) {
+                    self.leave_voice();
+                    let n = self.name_of(user_id);
+                    self.toast(format!("{n} отклонил звонок"), false);
+                }
             }
             ServerEv::Pong => {}
         }
@@ -869,22 +1203,7 @@ impl App {
     }
 
     #[cfg(target_os = "android")]
-    fn pick_file(&self, _ch: i64) {}
-    #[cfg(target_os = "android")]
     fn paste_image(&self, _ch: i64) {}
-
-    #[cfg(not(target_os = "android"))]
-    fn pick_file(&self, c: i64) {
-        let net = self.net.clone();
-        std::thread::spawn(move || {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Картинки", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
-                .pick_file()
-            {
-                let _ = net.send(Cmd::UploadFile { channel_id: c, path });
-            }
-        });
-    }
 
     #[cfg(not(target_os = "android"))]
     fn paste_image(&self, c: i64) {
@@ -1001,7 +1320,10 @@ impl App {
                 egui::TopBottomPanel::top("friends_header")
                     .frame(egui::Frame::default().fill(th().main).inner_margin(egui::Margin::symmetric(16, 10)))
                     .show(ctx, |ui| self.friends_tabs(ui));
-                egui::CentralPanel::default().frame(egui::Frame::default().fill(th().main).inner_margin(egui::Margin::symmetric(16, 8))).show(ctx, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 8))).show(ctx, |ui| {
+                    let full = ui.max_rect().expand2(Vec2::new(16.0, 8.0));
+                    let bg_ui = ui.new_child(egui::UiBuilder::new().max_rect(full));
+                    self.paint_bg(&bg_ui);
                     ui.multiply_opacity(a);
                     ui.add_space((1.0 - a) * 12.0);
                     self.friends_body(ui);
@@ -1140,7 +1462,7 @@ impl App {
             let r = h * 0.36;
             let ac = rect.left_center() + Vec2::new(14.0 + r, 0.0);
             let p = ui.painter();
-            paint_avatar(p, ac, r, &d.user.username, Some(self.online.contains(&d.user.id)), 0.0, if sel { th().selected } else { th().side });
+            paint_avatar(p, ac, r, d.user.id, &d.user.username, Some(self.online.contains(&d.user.id)), 0.0, if sel { th().selected } else { th().side });
             let unread = self.unread.get(&d.channel_id).copied().unwrap_or(0);
             let col = if unread > 0 || sel { th().text } else { th().muted };
             p.text(ac + Vec2::new(r + 12.0, 0.0), egui::Align2::LEFT_CENTER, &d.user.username, egui::FontId::proportional(if mobile() { 17.0 } else { 15.0 }), col);
@@ -1233,14 +1555,18 @@ impl App {
                             let name = self.name_of(u);
                             let talking = self.speaking.contains(&u);
                             any_speaking |= talking;
-                            let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), if mobile() { 34.0 } else { 26.0 }), Sense::hover());
+                            let (r, vresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), if mobile() { 34.0 } else { 26.0 }), Sense::click());
+                            if vresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                self.modal = Modal::Profile(u);
+                            }
+                            let silenced = self.cfg.muted_users.contains(&u);
                             let ac = r.left_center() + Vec2::new(42.0, 0.0);
                             let sp = if talking { 0.65 + 0.35 * (t * 7.0).sin() } else { 0.0 };
-                            paint_avatar(ui.painter(), ac, 10.0, &name, None, sp, th().side);
+                            paint_avatar(ui.painter(), ac, 10.0, u, &name, None, sp, th().side);
                             ui.painter().text(
                                 ac + Vec2::new(18.0, 0.0),
                                 egui::Align2::LEFT_CENTER,
-                                &name,
+                                if silenced { format!("{name}  🔇") } else { name.clone() },
                                 egui::FontId::proportional(if mobile() { 15.0 } else { 14.0 }),
                                 if talking { th().text } else { th().muted },
                             );
@@ -1272,12 +1598,12 @@ impl App {
                         for m in list {
                             let (resp, rect) = row(ui, 42.0, false);
                             let ac = rect.left_center() + Vec2::new(28.0, 0.0);
-                            paint_avatar(ui.painter(), ac, 15.0, &m.username, Some(online), 0.0, th().side);
+                            paint_avatar(ui.painter(), ac, 15.0, m.id, &m.username, Some(online), 0.0, th().side);
                             let label = if m.id == d.owner_id { format!("{}  · владелец", m.username) } else { m.username.clone() };
                             let col = if online { name_color(&m.username) } else { th().muted };
                             ui.painter().text(ac + Vec2::new(24.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(15.0), col);
-                            if resp.clicked() && m.id != self.my_id() {
-                                let _ = self.net.send(Cmd::OpenDm { user_id: m.id, call: false });
+                            if resp.clicked() {
+                                self.open_profile(m.id);
                             }
                         }
                     }
@@ -1290,7 +1616,7 @@ impl App {
             let title = self.voice_title(v);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("● Голос подключён").color(GREEN).strong().small());
+                    ui.label(RichText::new("Голос подключён").color(GREEN).strong().small());
                     ui.label(RichText::new(title).small().color(th().muted));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1303,8 +1629,12 @@ impl App {
         }
         ui.horizontal(|ui| {
             let me = self.me.as_ref().map(|m| m.username.clone()).unwrap_or_else(|| self.cfg.username.clone());
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
-            paint_avatar(ui.painter(), r.center(), 15.0, &me, Some(self.ws_ok), 0.0, th().dark);
+            let (r, aresp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+            paint_avatar(ui.painter(), r.center(), 15.0, self.my_id(), &me, Some(self.ws_ok), 0.0, th().dark);
+            if aresp.on_hover_text("мой профиль").clicked() {
+                let id = self.my_id();
+                self.open_profile(id);
+            }
             ui.label(RichText::new(&me).strong().color(th().text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.voice_buttons(ui));
         });
@@ -1488,7 +1818,7 @@ impl App {
     fn user_line(&self, ui: &egui::Ui, rect: Rect, u: &UserInfo, sub: &str) {
         let p = ui.painter();
         let ac = rect.left_center() + Vec2::new(32.0, 0.0);
-        paint_avatar(p, ac, 18.0, &u.username, Some(self.online.contains(&u.id)), 0.0, th().main);
+        paint_avatar(p, ac, 18.0, u.id, &u.username, Some(self.online.contains(&u.id)), 0.0, th().main);
         let x = ac.x + 30.0;
         if sub.is_empty() {
             p.text(Pos2::new(x, rect.center().y), egui::Align2::LEFT_CENTER, &u.username, egui::FontId::proportional(16.0), th().text);
@@ -1509,8 +1839,11 @@ impl App {
         if ibutton(&mut ui2, "📞", th().text, 17.0).on_hover_text("позвонить").clicked() {
             let _ = self.net.send(Cmd::OpenDm { user_id: f.id, call: true });
         }
-        if ibutton(&mut ui2, "💬", th().text, 17.0).on_hover_text("написать").clicked() || (resp.clicked() && !mobile()) {
+        if ibutton(&mut ui2, "💬", th().text, 17.0).on_hover_text("написать").clicked() {
             let _ = self.net.send(Cmd::OpenDm { user_id: f.id, call: false });
+        }
+        if resp.clicked() {
+            self.open_profile(f.id);
         }
     }
 
@@ -1539,7 +1872,7 @@ impl App {
                     }
                     if let Some(u) = &meta.dm_user {
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                        paint_avatar(ui.painter(), r.center(), 13.0, &u.username, Some(self.online.contains(&u.id)), 0.0, th().main);
+                        paint_avatar(ui.painter(), r.center(), 13.0, u.id, &u.username, Some(self.online.contains(&u.id)), 0.0, th().main);
                     }
                     ui.label(RichText::new(&title).strong().size(if mobile() { 18.0 } else { 16.0 }).color(th().text));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1553,9 +1886,30 @@ impl App {
                                 if abutton(ui, "Завершить", RED, Vec2::new(96.0, 32.0)).clicked() {
                                     self.leave_voice();
                                 }
+                                if let Some((c, t)) = self.call_started {
+                                    if c == ch {
+                                        let secs = t.elapsed().as_secs();
+                                        ui.label(RichText::new(format!("🔊 {:02}:{:02}", secs / 60, secs % 60)).color(GREEN).strong());
+                                        ui.ctx().request_repaint_after(Duration::from_millis(500));
+                                    }
+                                }
                             } else if ibutton(ui, "📞", GREEN, 20.0).on_hover_text("позвонить").clicked() {
                                 self.join_voice(ch);
                             }
+                        }
+                        let muted = self.cfg.muted_channels.contains(&ch);
+                        if ibutton(ui, if muted { "🔕" } else { "🔔" }, if muted { RED } else { th().muted }, 17.0)
+                            .on_hover_text(if muted { "уведомления выключены" } else { "заглушить уведомления" })
+                            .clicked()
+                        {
+                            if muted {
+                                self.cfg.muted_channels.remove(&ch);
+                            } else {
+                                self.cfg.muted_channels.insert(ch);
+                            }
+                            save_config(&self.cfg);
+                            self.sync_notify();
+                            self.toast(if muted { "Уведомления включены" } else { "Уведомления заглушены" }, true);
                         }
                     });
                 });
@@ -1570,8 +1924,17 @@ impl App {
         egui::TopBottomPanel::bottom("chat_input_panel")
             .frame(egui::Frame::default().fill(th().main).inner_margin(egui::Margin { left: 10, right: 10, top: 6, bottom: 10 }))
             .show(ctx, |ui| {
+                if self.uploading > 0 {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Загружаю файл…").small().color(th().muted));
+                    });
+                }
                 if mobile() {
                     ui.horizontal(|ui| {
+                        if ibutton(ui, "➕", th().text, 20.0).clicked() {
+                            self.pick(Pick::Attach(ch));
+                        }
                         let w = ui.available_width() - 100.0;
                         let enter = self.ime.field(ui, "chat", &mut self.input, &hint, false, w, &fstyle());
                         if ibutton(ui, "GIF", th().text, 15.0).clicked() {
@@ -1586,8 +1949,8 @@ impl App {
                 }
                 egui::Frame::default().fill(th().input).corner_radius(10.0).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        if ibutton(ui, "➕", th().muted, 16.0).on_hover_text("отправить скрин (или Ctrl+V)").clicked() {
-                            self.pick_file(ch);
+                        if ibutton(ui, "➕", th().muted, 16.0).on_hover_text("фото, видео или файл (до 10 МБ); скрин — Ctrl+V").clicked() {
+                            self.pick(Pick::Attach(ch));
                         }
                         let focused = ctx.memory(|m| m.has_focus(self.input_id));
                         if focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
@@ -1623,8 +1986,11 @@ impl App {
 
         // messages
         let mut open_full = None;
+        let mut open_profile: Option<i64> = None;
+        let mut open_file: Option<(i64, String, String)> = None;
         let mut load_older = None;
-        egui::CentralPanel::default().frame(egui::Frame::default().fill(th().main)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+            self.paint_bg(ui);
             ui.multiply_opacity(a);
             egui::ScrollArea::vertical()
                 .stick_to_bottom(true)
@@ -1649,7 +2015,7 @@ impl App {
                         ui.vertical_centered(|ui| {
                             if let Some(u) = &meta.dm_user {
                                 let (r, _) = ui.allocate_exact_size(Vec2::splat(80.0), Sense::hover());
-                                paint_avatar(ui.painter(), r.center(), 38.0, &u.username, None, 0.0, th().main);
+                                paint_avatar(ui.painter(), r.center(), 38.0, u.id, &u.username, None, 0.0, th().main);
                                 ui.label(RichText::new(&u.username).size(22.0).strong().color(th().text));
                                 ui.label(RichText::new(format!("Это начало вашей переписки с {}", u.username)).color(th().muted));
                             } else {
@@ -1672,16 +2038,21 @@ impl App {
                             ui.add_space((1.0 - appear) * 10.0);
                             ui.horizontal_top(|ui| {
                                 ui.add_space(pad);
-                                let (rect, _) = ui.allocate_exact_size(Vec2::new(av, if grouped { 2.0 } else { av }), Sense::hover());
+                                let (rect, aresp) = ui.allocate_exact_size(Vec2::new(av, if grouped { 2.0 } else { av }), Sense::click());
                                 if !grouped {
-                                    paint_avatar(ui.painter(), rect.center(), av / 2.0 - 1.0, &m.username, None, 0.0, th().main);
+                                    paint_avatar(ui.painter(), rect.center(), av / 2.0 - 1.0, m.user_id, &m.username, None, 0.0, th().main);
+                                    if aresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                        open_profile = Some(m.user_id);
+                                    }
                                 }
                                 ui.add_space(8.0);
                                 ui.vertical(|ui| {
                                     ui.set_max_width(ui.available_width() - pad);
                                     if !grouped {
                                         ui.horizontal(|ui| {
-                                            ui.label(RichText::new(&m.username).strong().color(name_color(&m.username)));
+                                            if ui.add(egui::Label::new(RichText::new(&m.username).strong().color(name_color(&m.username))).sense(Sense::click())).clicked() {
+                                                open_profile = Some(m.user_id);
+                                            }
                                             ui.label(RichText::new(fmt_time(m.ts)).small().color(th().muted));
                                         });
                                     }
@@ -1703,6 +2074,42 @@ impl App {
                                                 }
                                             }
                                         }
+                                        "file" => match m.attachment_id {
+                                            Some(aid) => {
+                                                let name = m.file_name.clone().unwrap_or_else(|| "файл".into());
+                                                let mime = m.mime.clone().unwrap_or_default();
+                                                let icon = if mime.starts_with("video/") {
+                                                    "🎬"
+                                                } else if mime.starts_with("audio/") {
+                                                    "🎵"
+                                                } else if mime.starts_with("image/") {
+                                                    "🖼"
+                                                } else {
+                                                    "📄"
+                                                };
+                                                let size = m.file_size.unwrap_or(0) as f64;
+                                                let size_s = if size > 1048576.0 { format!("{:.1} МБ", size / 1048576.0) } else { format!("{:.0} КБ", (size / 1024.0).max(1.0)) };
+                                                egui::Frame::default().fill(th().side).corner_radius(10.0).inner_margin(10.0).show(ui, |ui| {
+                                                    ui.set_max_width(max_w.min(380.0));
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(RichText::new(icon).size(26.0));
+                                                        ui.vertical(|ui| {
+                                                            ui.add(egui::Label::new(RichText::new(&name).color(Color32::from_rgb(0, 168, 252))).truncate());
+                                                            ui.label(RichText::new(size_s).small().color(th().muted));
+                                                        });
+                                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                            let label = if mime.starts_with("video/") || mime.starts_with("audio/") { "▶" } else { "⬇" };
+                                                            if abutton(ui, label, th().accent, Vec2::new(40.0, 36.0)).on_hover_text("скачать и открыть").clicked() {
+                                                                open_file = Some((aid, name.clone(), mime.clone()));
+                                                            }
+                                                        });
+                                                    });
+                                                });
+                                            }
+                                            None => {
+                                                ui.label(RichText::new("[файл удалён — место на сервере кончилось]").color(th().muted));
+                                            }
+                                        },
                                         "image" => {
                                             if let Some(aid) = m.attachment_id {
                                                 let key = format!("img:{aid}");
@@ -1741,9 +2148,13 @@ impl App {
                 });
         });
         if let Some(aid) = open_full {
-            if !mobile() {
-                let _ = self.net.send(Cmd::OpenFull(aid));
-            }
+            let _ = self.net.send(Cmd::OpenFile { attachment_id: aid, name: format!("kentcord_{aid}.jpg"), mime: "image/jpeg".into() });
+        }
+        if let Some(uid) = open_profile {
+            self.open_profile(uid);
+        }
+        if let Some((aid, name, mime)) = open_file {
+            let _ = self.net.send(Cmd::OpenFile { attachment_id: aid, name, mime });
         }
         if let Some(before) = load_older {
             if !self.loading.contains(&ch) {
@@ -1824,6 +2235,19 @@ impl App {
         match self.mstack {
             MScreen::Chat(ch) => self.chat_ui(ctx, ch),
             MScreen::Channels(s) => self.mobile_channels(ctx, s),
+            MScreen::Settings => {
+                self.mobile_top_bar(ctx, "Настроечки", true, None);
+                self.mobile_voice_bar(ctx);
+                let a = self.anim_in(ctx);
+                egui::CentralPanel::default().frame(egui::Frame::default().fill(th().main).inner_margin(egui::Margin::symmetric(14, 8))).show(ctx, |ui| {
+                    ui.multiply_opacity(a);
+                    ui.add_space((1.0 - a) * 14.0);
+                    if self.devices.0.is_empty() && self.devices.1.is_empty() {
+                        self.devices = audio::list_devices();
+                    }
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.settings_body(ui, ctx));
+                });
+            }
             MScreen::Root => self.mobile_root(ctx),
         }
     }
@@ -1863,7 +2287,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("● В голосе").color(GREEN).strong().small());
+                        ui.label(RichText::new("В голосе").color(GREEN).strong().small());
                         ui.label(RichText::new(title).small().color(th().muted));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1889,10 +2313,17 @@ impl App {
             Tab::Chats => ("Сообщения", None),
             Tab::Servers => ("Серверы", Some("➕")),
             Tab::Friends => ("Друзья", None),
-            Tab::Me => ("Профиль", None),
+            Tab::Me => ("Профиль", Some("⚙")),
         };
-        if self.mobile_top_bar(ctx, title, false, action) && self.tab == Tab::Servers {
-            self.modal = Modal::CreateServer(String::new());
+        if self.mobile_top_bar(ctx, title, false, action) {
+            match self.tab {
+                Tab::Servers => self.modal = Modal::CreateServer(String::new()),
+                Tab::Me => {
+                    self.mstack = MScreen::Settings;
+                    self.touch_nav();
+                }
+                _ => {}
+            }
         }
         // bottom navigation
         egui::TopBottomPanel::bottom("m_nav")
@@ -1988,19 +2419,24 @@ impl App {
                 }
                 Tab::Me => {
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        ui.add_space(10.0);
-                        ui.vertical_centered(|ui| {
-                            let me = self.me.as_ref().map(|m| m.username.clone()).unwrap_or_else(|| self.cfg.username.clone());
-                            let (r, _) = ui.allocate_exact_size(Vec2::splat(90.0), Sense::hover());
-                            paint_avatar(ui.painter(), r.center(), 42.0, &me, Some(self.ws_ok), 0.0, th().main);
-                            ui.label(RichText::new(me).size(22.0).strong().color(th().text));
-                        });
-                        ui.add_space(10.0);
                         egui::Frame::default().inner_margin(egui::Margin::symmetric(12, 0)).show(ui, |ui| {
-                            if self.devices.0.is_empty() && self.devices.1.is_empty() {
-                                self.devices = audio::list_devices();
+                            self.profile_editor(ui);
+                            ui.add_space(14.0);
+                            let (resp, rect) = row(ui, 56.0, false);
+                            let p = ui.painter();
+                            p.text(rect.left_center() + Vec2::new(20.0, 0.0), egui::Align2::LEFT_CENTER, "⚙", egui::FontId::proportional(22.0), th().text);
+                            p.text(rect.left_center() + Vec2::new(56.0, 0.0), egui::Align2::LEFT_CENTER, "Настроечки", egui::FontId::proportional(17.0), th().text);
+                            p.text(rect.right_center() - Vec2::new(20.0, 0.0), egui::Align2::RIGHT_CENTER, "›", egui::FontId::proportional(24.0), th().muted);
+                            if resp.clicked() {
+                                self.mstack = MScreen::Settings;
+                                self.touch_nav();
                             }
-                            self.settings_body(ui, ctx);
+                            let (resp, rect) = row(ui, 56.0, false);
+                            ui.painter().text(rect.left_center() + Vec2::new(20.0, 0.0), egui::Align2::LEFT_CENTER, "🚪", egui::FontId::proportional(20.0), RED);
+                            ui.painter().text(rect.left_center() + Vec2::new(56.0, 0.0), egui::Align2::LEFT_CENTER, "Выйти из аккаунта", egui::FontId::proportional(17.0), RED);
+                            if resp.clicked() {
+                                self.modal = Modal::Confirm { text: "Выйти из аккаунта?".into(), action: Confirm::Logout };
+                            }
                         });
                     });
                 }
@@ -2029,7 +2465,7 @@ impl App {
                 for m in &d.members {
                     let (_, rect) = row(ui, 48.0, false);
                     let ac = rect.left_center() + Vec2::new(30.0, 0.0);
-                    paint_avatar(ui.painter(), ac, 16.0, &m.username, Some(self.online.contains(&m.id)), 0.0, th().side);
+                    paint_avatar(ui.painter(), ac, 16.0, m.id, &m.username, Some(self.online.contains(&m.id)), 0.0, th().side);
                     let label = if m.id == d.owner_id { format!("{}  · владелец", m.username) } else { m.username.clone() };
                     ui.painter().text(ac + Vec2::new(26.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(16.0), th().text);
                 }
@@ -2052,6 +2488,90 @@ impl App {
         let mut keep = true;
         let next = match modal {
             Modal::None => Modal::None,
+            Modal::Profile(uid) => {
+                let me = self.my_id();
+                let name = self.profiles.get(&uid).map(|p| p.username.clone()).unwrap_or_else(|| self.name_of(uid));
+                let bio = self.profiles.get(&uid).map(|p| p.bio.clone()).unwrap_or_default();
+                let friend = self.home.as_ref().is_some_and(|h| h.friends.iter().any(|f| f.id == uid));
+                let dm = self.home.as_ref().and_then(|h| h.dms.iter().find(|d| d.user.id == uid).map(|d| d.channel_id));
+                let mut next = Modal::Profile(uid);
+                let appear = ctx.animate_bool_with_time(egui::Id::new("prof").with(uid), true, 0.2);
+                Self::modal_window(ctx, " ").open(&mut keep).show(ctx, |ui| {
+                    ui.multiply_opacity(appear);
+                    let w = ui.available_width();
+                    // banner
+                    let (banner, _) = ui.allocate_exact_size(Vec2::new(w, 70.0), Sense::hover());
+                    ui.painter().rect_filled(banner, 10.0, name_color(&name).gamma_multiply(0.8));
+                    let ac = Pos2::new(banner.left() + 56.0, banner.bottom());
+                    ui.painter().circle_filled(ac, 46.0, th().side);
+                    paint_avatar(ui.painter(), ac, 40.0, uid, &name, Some(self.online.contains(&uid)), 0.0, th().side);
+                    ui.add_space(46.0);
+                    ui.label(RichText::new(&name).size(22.0).strong().color(th().text));
+                    ui.label(RichText::new(if self.online.contains(&uid) { "В сети" } else { "Не в сети" }).small().color(th().muted));
+                    ui.add_space(8.0);
+                    egui::Frame::default().fill(th().dark).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
+                        ui.set_width(w - 20.0);
+                        ui.label(RichText::new("ОБО МНЕ").small().strong().color(th().muted));
+                        ui.label(RichText::new(if bio.is_empty() { "Пока ничего не написал." } else { bio.as_str() }).color(th().msg));
+                    });
+                    ui.add_space(10.0);
+                    if uid == me {
+                        if abutton(ui, "Изменить профиль", th().accent, Vec2::new(w, 38.0)).clicked() {
+                            next = Modal::None;
+                            if mobile() {
+                                self.tab = Tab::Me;
+                                self.mstack = MScreen::Root;
+                            } else {
+                                self.settings_open = true;
+                                self.devices = audio::list_devices();
+                            }
+                        }
+                        return;
+                    }
+                    let half = (w - 8.0) / 2.0;
+                    if friend {
+                        ui.horizontal(|ui| {
+                            if abutton(ui, "💬 Написать", th().accent, Vec2::new(half, 38.0)).clicked() {
+                                let _ = self.net.send(Cmd::OpenDm { user_id: uid, call: false });
+                                next = Modal::None;
+                            }
+                            if abutton(ui, "📞 Позвонить", GREEN, Vec2::new(half, 38.0)).clicked() {
+                                let _ = self.net.send(Cmd::OpenDm { user_id: uid, call: true });
+                                next = Modal::None;
+                            }
+                        });
+                    } else if !self.home.as_ref().is_some_and(|h| h.outgoing.iter().any(|o| o.id == uid)) {
+                        if abutton(ui, "Добавить в друзья", GREEN, Vec2::new(w, 38.0)).clicked() {
+                            let _ = self.net.send(Cmd::FriendRequest { username: None, user_id: Some(uid) });
+                        }
+                    }
+                    ui.add_space(6.0);
+                    let silenced = self.cfg.muted_users.contains(&uid);
+                    if abutton(ui, if silenced { "🔊 Снова слышать в войсе" } else { "🔇 Не слышать в войсе (только для меня)" }, th().hover, Vec2::new(w, 38.0)).clicked() {
+                        if silenced {
+                            self.cfg.muted_users.remove(&uid);
+                        } else {
+                            self.cfg.muted_users.insert(uid);
+                        }
+                        *self.audio.shared.muted_users.lock().unwrap() = self.cfg.muted_users.clone();
+                        save_config(&self.cfg);
+                    }
+                    if let Some(ch) = dm {
+                        ui.add_space(6.0);
+                        let m = self.cfg.muted_channels.contains(&ch);
+                        if abutton(ui, if m { "🔔 Включить уведомления ЛС" } else { "🔕 Заглушить уведомления ЛС" }, th().hover, Vec2::new(w, 38.0)).clicked() {
+                            if m {
+                                self.cfg.muted_channels.remove(&ch);
+                            } else {
+                                self.cfg.muted_channels.insert(ch);
+                            }
+                            save_config(&self.cfg);
+                            self.sync_notify();
+                        }
+                    }
+                });
+                next
+            }
             Modal::CreateServer(mut name) => {
                 let mut create = false;
                 Self::modal_window(ctx, "Создать сервер").open(&mut keep).show(ctx, |ui| {
@@ -2099,8 +2619,21 @@ impl App {
                     let friends: Vec<UserInfo> = self.home.as_ref().map(|h| h.friends.clone()).unwrap_or_default();
                     let full = d.members.len() as i64 >= d.max_members;
                     Self::modal_window(ctx, &d.name).open(&mut keep).show(ctx, |ui| {
-                        egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() * 0.65).show(ui, |ui| {
+                        let h = ctx.screen_rect().height() * 0.65;
+                        egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h.min(420.0)).show(ui, |ui| {
                             ui.label(RichText::new(format!("Участников: {}/{}", d.members.len(), d.max_members)).color(th().muted));
+                            ui.add_space(6.0);
+                            let sm = self.cfg.muted_servers.contains(&s);
+                            let w0 = ui.available_width();
+                            if abutton(ui, if sm { "🔔 Включить уведомления сервера" } else { "🔕 Заглушить уведомления сервера" }, th().hover, Vec2::new(w0, 36.0)).clicked() {
+                                if sm {
+                                    self.cfg.muted_servers.remove(&s);
+                                } else {
+                                    self.cfg.muted_servers.insert(s);
+                                }
+                                save_config(&self.cfg);
+                                self.sync_notify();
+                            }
                             section(ui, "ПРИГЛАСИТЬ ДРУЗЕЙ");
                             let invitable: Vec<&UserInfo> = friends.iter().filter(|f| !d.members.iter().any(|m| m.id == f.id)).collect();
                             if invitable.is_empty() {
@@ -2183,50 +2716,161 @@ impl App {
         }
     }
 
-    /// Someone is calling us in a DM.
-    fn call_banner(&mut self, ctx: &egui::Context) {
-        let Some(h) = &self.home else { return };
-        let me = self.my_id();
-        let ringing = h.dms.iter().find(|d| {
-            self.my_voice != Some(d.channel_id)
-                && !self.ring_dismissed.contains(&d.channel_id)
-                && self.voice.get(&d.channel_id).is_some_and(|v| v.contains(&d.user.id) && !v.contains(&me))
+    fn open_profile(&mut self, uid: i64) {
+        if self.profile_requested.insert(uid) || !self.profiles.contains_key(&uid) {
+            let _ = self.net.send(Cmd::GetUser(uid));
+        }
+        self.modal = Modal::Profile(uid);
+    }
+
+    /// Own avatar + description editor (Profile tab / desktop settings window).
+    fn profile_editor(&mut self, ui: &mut egui::Ui) {
+        let me = self.me.as_ref().map(|m| m.username.clone()).unwrap_or_else(|| self.cfg.username.clone());
+        let id = self.my_id();
+        ui.add_space(10.0);
+        ui.vertical_centered(|ui| {
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(100.0), Sense::click());
+            let h = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.15);
+            paint_avatar(ui.painter(), r.center(), 46.0, id, &me, Some(self.ws_ok), 0.0, th().main);
+            if h > 0.0 {
+                ui.painter().circle_filled(r.center(), 46.0, Color32::from_black_alpha((140.0 * h) as u8));
+                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "📷", egui::FontId::proportional(24.0), Color32::WHITE.gamma_multiply(h));
+            }
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                self.pick(Pick::Avatar);
+            }
+            ui.label(RichText::new(&me).size(22.0).strong().color(th().text));
+            ui.horizontal(|ui| {
+                let w = ui.available_width();
+                ui.add_space((w - 250.0).max(0.0) / 2.0);
+                if ui.button("Сменить аватарку").clicked() {
+                    self.pick(Pick::Avatar);
+                }
+                if self.avatars.get(&id).copied().flatten().is_some() && ui.button("Убрать").clicked() {
+                    let _ = self.net.send(Cmd::RemoveAvatar);
+                }
+            });
         });
-        let Some(d) = ringing.cloned() else { return };
+        ui.add_space(10.0);
+        ui.label(RichText::new("ОПИСАНИЕ").small().strong().color(th().muted));
+        let mut bio = self.bio_edit.clone().unwrap_or_default();
+        let w = ui.available_width();
+        let enter = self.ime.field(ui, "bio", &mut bio, "Расскажи о себе (до 190 символов)", false, w, &fstyle());
+        if bio.chars().count() > 190 {
+            bio = bio.chars().take(190).collect();
+        }
+        let saved = self.profiles.get(&id).map(|p| p.bio.clone()).unwrap_or_default();
+        self.bio_edit = Some(bio.clone());
+        if bio != saved {
+            ui.add_space(4.0);
+            if abutton(ui, "Сохранить описание", GREEN, Vec2::new(w, 36.0)).clicked() || enter {
+                let _ = self.net.send(Cmd::SetBio(bio.clone()));
+                self.ime.hide();
+            }
+        }
+    }
+
+    /// Incoming / outgoing call screens with animation.
+    fn call_overlay(&mut self, ctx: &egui::Context) {
         let t = self.started.elapsed().as_secs_f32();
-        ctx.request_repaint_after(Duration::from_millis(40));
-        let mut answer = false;
-        let mut dismiss = false;
-        egui::Area::new(egui::Id::new("call_banner"))
-            .anchor(egui::Align2::CENTER_TOP, [0.0, if mobile() { 64.0 } else { 16.0 }])
+        let screen = ctx.screen_rect();
+        // ---- incoming
+        if let Some(ch) = crate::notify::ringing() {
+            let Some(d) = self.home.as_ref().and_then(|h| h.dms.iter().find(|d| d.channel_id == ch)).cloned() else { return };
+            let appear = ctx.animate_bool_with_time(egui::Id::new("ring_in"), true, 0.3);
+            ctx.request_repaint();
+            let mut accept = false;
+            let mut decline = false;
+            egui::Area::new(egui::Id::new("call_overlay"))
+                .fixed_pos(screen.min)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click()); // block clicks behind
+                    let p = ui.painter();
+                    p.rect_filled(rect, 0.0, Color32::from_black_alpha((190.0 * appear) as u8));
+                    let c = rect.center() - Vec2::new(0.0, 60.0 + (1.0 - appear) * 40.0);
+                    // expanding rings
+                    for i in 0..3 {
+                        let ph = (t * 0.7 + i as f32 / 3.0) % 1.0;
+                        let r = 56.0 + ph * 80.0;
+                        p.circle_stroke(c, r, egui::Stroke::new(3.0_f32, GREEN.gamma_multiply((1.0 - ph) * 0.8 * appear)));
+                    }
+                    let bob = (t * 3.0).sin() * 3.0;
+                    paint_avatar(p, c + Vec2::new(0.0, bob), 54.0, d.user.id, &d.user.username, None, 0.0, Color32::BLACK);
+                    p.text(c + Vec2::new(0.0, 100.0), egui::Align2::CENTER_CENTER, &d.user.username, egui::FontId::proportional(26.0), Color32::WHITE.gamma_multiply(appear));
+                    let dots = ".".repeat(1 + (t * 2.0) as usize % 3);
+                    p.text(c + Vec2::new(0.0, 130.0), egui::Align2::CENTER_CENTER, format!("Входящий звонок{dots}"), egui::FontId::proportional(16.0), GREEN.gamma_multiply(appear));
+                    // buttons
+                    let by = c.y + 220.0;
+                    let mut round = |ui: &mut egui::Ui, center: Pos2, fill: Color32, label: &str, rot: bool| -> bool {
+                        let r = Rect::from_center_size(center, Vec2::splat(76.0));
+                        let resp = ui.interact(r, ui.id().with(label), Sense::click());
+                        let hv = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+                        let wobble = if rot { (t * 14.0).sin() * 0.08 } else { 0.0 };
+                        let rad = 34.0 + hv * 4.0;
+                        ui.painter().circle_filled(center, rad, fill);
+                        let txt = if rot { "📞" } else { "✖" };
+                        let off = Vec2::new(wobble * 30.0, 0.0);
+                        ui.painter().text(center + off, egui::Align2::CENTER_CENTER, txt, egui::FontId::proportional(28.0), Color32::WHITE);
+                        ui.painter().text(center + Vec2::new(0.0, 52.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(14.0), Color32::WHITE);
+                        resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                    };
+                    decline = round(ui, Pos2::new(c.x - 80.0, by), RED, "Отклонить", false);
+                    accept = round(ui, Pos2::new(c.x + 80.0, by), GREEN, "Принять", true);
+                });
+            if accept {
+                crate::notify::dismiss(ch);
+                self.open_dm_channel(ch);
+                self.join_voice(ch);
+            } else if decline {
+                crate::notify::dismiss(ch);
+                let _ = self.net.send(Cmd::CallDecline(ch));
+            }
+            return;
+        }
+        ctx.animate_bool_with_time(egui::Id::new("ring_in"), false, 0.0);
+        // ---- outgoing
+        let Some((ch, since)) = crate::notify::outgoing() else { return };
+        if self.my_voice != Some(ch) {
+            return;
+        }
+        let Some(d) = self.home.as_ref().and_then(|h| h.dms.iter().find(|d| d.channel_id == ch)).cloned() else { return };
+        if since.elapsed().as_secs() >= 40 {
+            self.leave_voice();
+            self.toast(format!("{} не отвечает", d.user.username), false);
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(30));
+        let mut cancel = false;
+        egui::Area::new(egui::Id::new("outgoing_call"))
+            .anchor(egui::Align2::CENTER_TOP, [0.0, if mobile() { 70.0 } else { 60.0 }])
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let pulse = 0.5 + 0.5 * (t * 5.0).sin();
                 egui::Frame::default()
                     .fill(th().dark)
-                    .stroke(egui::Stroke::new(2.0_f32, GREEN.gamma_multiply(0.4 + 0.6 * pulse)))
-                    .corner_radius(14.0)
-                    .inner_margin(12.0)
+                    .stroke(egui::Stroke::new(1.0_f32, th().hover))
+                    .corner_radius(18.0)
+                    .inner_margin(egui::Margin::symmetric(22, 16))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-                            paint_avatar(ui.painter(), r.center(), 18.0, &d.user.username, None, pulse, th().dark);
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(&d.user.username).strong().color(th().text));
-                                ui.label(RichText::new("📞 звонит тебе…").small().color(GREEN));
-                            });
-                            ui.add_space(12.0);
-                            answer = abutton(ui, "Ответить", GREEN, Vec2::new(96.0, 36.0)).clicked();
-                            dismiss = abutton(ui, "✖", RED, Vec2::new(40.0, 36.0)).clicked();
+                        ui.set_width(240.0);
+                        ui.vertical_centered(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(110.0), Sense::hover());
+                            let p = ui.painter();
+                            for i in 0..2 {
+                                let ph = (t * 0.9 + i as f32 / 2.0) % 1.0;
+                                p.circle_stroke(r.center(), 36.0 + ph * 18.0, egui::Stroke::new(2.0_f32, th().accent.gamma_multiply(1.0 - ph)));
+                            }
+                            paint_avatar(p, r.center(), 34.0, d.user.id, &d.user.username, None, 0.0, th().dark);
+                            ui.label(RichText::new(&d.user.username).size(18.0).strong().color(th().text));
+                            let dots = ".".repeat(1 + (t * 2.0) as usize % 3);
+                            ui.label(RichText::new(format!("Вызов{dots}")).color(th().muted));
+                            ui.add_space(8.0);
+                            cancel = abutton(ui, "Отменить", RED, Vec2::new(200.0, 38.0)).clicked();
                         });
                     });
             });
-        if answer {
-            self.open_dm_channel(d.channel_id);
-            self.join_voice(d.channel_id);
-        }
-        if dismiss {
-            self.ring_dismissed.insert(d.channel_id);
+        if cancel {
+            self.leave_voice();
         }
     }
 
@@ -2263,8 +2907,14 @@ impl App {
             return;
         }
         let mut open = true;
-        Self::modal_window(ctx, "Настройки").open(&mut open).show(ctx, |ui| {
-            egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() * 0.75).show(ui, |ui| self.settings_body(ui, ctx));
+        Self::modal_window(ctx, "Профиль и настроечки").open(&mut open).show(ctx, |ui| {
+            let h = ctx.screen_rect().height() * 0.78;
+            egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).show(ui, |ui| {
+                self.profile_editor(ui);
+                ui.separator();
+                ui.add_space(6.0);
+                self.settings_body(ui, ctx);
+            });
         });
         if !open {
             self.settings_open = false;
@@ -2301,19 +2951,106 @@ impl App {
                     theme_changed = true;
                 }
             }
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Акцент").color(th().muted));
-            let mut col = th().accent;
-            if ui.color_edit_button_srgba(&mut col).changed() {
-                self.cfg.accent = Some([col.r(), col.g(), col.b()]);
+            // "own" theme tile with a rainbow
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(58.0, 58.0), Sense::click());
+            let p = ui.painter();
+            let mut mesh = egui::Mesh::default();
+            let cols = [c(242, 63, 66), c(240, 178, 50), c(35, 165, 90), c(0, 168, 252), c(168, 85, 247)];
+            let r = rect.shrink(2.0);
+            for (i, col) in cols.iter().enumerate() {
+                let x0 = r.left() + r.width() * i as f32 / 5.0;
+                let x1 = r.left() + r.width() * (i + 1) as f32 / 5.0;
+                mesh.add_colored_rect(Rect::from_min_max(Pos2::new(x0, r.top()), Pos2::new(x1, r.bottom())), *col);
+            }
+            p.add(mesh);
+            p.text(r.center(), egui::Align2::CENTER_CENTER, "Своя", egui::FontId::proportional(12.0), Color32::WHITE);
+            if self.cfg.theme == "Своя" {
+                p.rect_stroke(r, 4.0, egui::Stroke::new(2.0_f32, th().text), egui::StrokeKind::Outside);
+            }
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if self.cfg.custom.is_none() {
+                    let t = th();
+                    let rgb = |c: Color32| [c.r(), c.g(), c.b()];
+                    self.cfg.custom = Some([rgb(t.main), rgb(t.side), rgb(t.accent), rgb(t.text)]);
+                }
+                self.cfg.theme = "Своя".into();
                 theme_changed = true;
             }
-            if self.cfg.accent.is_some() && ui.small_button("сбросить").clicked() {
-                self.cfg.accent = None;
-                theme_changed = true;
+        });
+        if self.cfg.theme == "Своя" {
+            let mut cc = self.cfg.custom.unwrap_or([[49, 51, 56], [43, 45, 49], [88, 101, 242], [242, 243, 245]]);
+            ui.horizontal_wrapped(|ui| {
+                for (i, label) in ["Фон", "Панели", "Акцент", "Текст"].iter().enumerate() {
+                    ui.label(RichText::new(*label).color(th().muted));
+                    let mut col = c(cc[i][0], cc[i][1], cc[i][2]);
+                    if ui.color_edit_button_srgba(&mut col).changed() {
+                        cc[i] = [col.r(), col.g(), col.b()];
+                        theme_changed = true;
+                    }
+                    ui.add_space(8.0);
+                }
+            });
+            self.cfg.custom = Some(cc);
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Акцент").color(th().muted));
+                let mut col = th().accent;
+                if ui.color_edit_button_srgba(&mut col).changed() {
+                    self.cfg.accent = Some([col.r(), col.g(), col.b()]);
+                    theme_changed = true;
+                }
+                if self.cfg.accent.is_some() && ui.small_button("сбросить").clicked() {
+                    self.cfg.accent = None;
+                    theme_changed = true;
+                }
+            });
+        }
+        ui.add_space(10.0);
+        ui.label(RichText::new("ФОН ЧАТА").small().strong().color(th().muted));
+        ui.horizontal_wrapped(|ui| {
+            for (key, label) in [("", "Обычный"), ("gradient", "Градиент"), ("wallpaper", "Обои")] {
+                let sel = self.cfg.bg == key;
+                let fill = if sel { th().accent } else { th().hover };
+                if abutton(ui, label, fill, Vec2::new(96.0, 32.0)).clicked() {
+                    if key == "wallpaper" && self.cfg.wallpaper.is_none() {
+                        self.pick(Pick::Wallpaper);
+                    } else {
+                        self.cfg.bg = key.into();
+                        save_config(&self.cfg);
+                    }
+                }
             }
         });
+        match self.cfg.bg.as_str() {
+            "gradient" => {
+                ui.horizontal(|ui| {
+                    for (i, label) in ["Сверху", "Снизу"].iter().enumerate() {
+                        ui.label(RichText::new(*label).color(th().muted));
+                        let g = self.cfg.grad[i];
+                        let mut col = c(g[0], g[1], g[2]);
+                        if ui.color_edit_button_srgba(&mut col).changed() {
+                            self.cfg.grad[i] = [col.r(), col.g(), col.b()];
+                            save_config(&self.cfg);
+                        }
+                        ui.add_space(8.0);
+                    }
+                });
+            }
+            "wallpaper" => {
+                if ui.button("🖼  Выбрать другую картинку").clicked() {
+                    self.pick(Pick::Wallpaper);
+                }
+            }
+            _ => {}
+        }
+        if !self.cfg.bg.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Затемнение").color(th().muted));
+                if ui.add(egui::Slider::new(&mut self.cfg.dim, 0.0..=0.9).show_value(false)).drag_stopped() {
+                    save_config(&self.cfg);
+                }
+            });
+        }
         ui.add_space(12.0);
         let combo_w = full_w.min(360.0);
         ui.label(RichText::new("МИКРОФОН").small().strong().color(th().muted));
@@ -2370,13 +3107,13 @@ impl App {
             self.cfg.volume = Some(vol);
         }
         ui.add_space(16.0);
-        if abutton(ui, "Выйти из аккаунта", RED, Vec2::new(combo_w, 40.0)).clicked() {
+        if !mobile() && abutton(ui, "Выйти из аккаунта", RED, Vec2::new(combo_w, 40.0)).clicked() {
             self.settings_open = false;
             self.modal = Modal::Confirm { text: "Выйти из аккаунта?".into(), action: Confirm::Logout };
         }
         ui.add_space(10.0);
         if theme_changed {
-            apply_theme(ctx, &self.cfg.theme, self.cfg.accent);
+            apply_theme(ctx, &self.cfg);
             save_config(&self.cfg);
         }
         if restart {
@@ -2443,6 +3180,37 @@ fn style(ctx: &egui::Context) {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events(ctx);
+        self.poll_picks();
+        #[cfg(target_os = "android")]
+        if self.picking.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
+        // call timer for DM calls
+        let other_in = self.my_voice.and_then(|v| {
+            let d = self.home.as_ref()?.dms.iter().find(|d| d.channel_id == v)?;
+            Some((v, self.voice.get(&v).is_some_and(|l| l.contains(&d.user.id))))
+        });
+        match other_in {
+            Some((v, true)) => {
+                if self.call_started.map(|x| x.0) != Some(v) {
+                    self.call_started = Some((v, Instant::now()));
+                }
+            }
+            Some((v, false)) if self.call_started.map(|x| x.0) == Some(v) => {
+                // the other person hung up
+                self.call_started = None;
+                self.leave_voice();
+                self.toast("Звонок завершён", true);
+            }
+            _ => self.call_started = None,
+        }
+        let (me, focused, viewing, my_voice) = (self.my_id(), ctx.input(|i| i.focused), self.current_chat(), self.my_voice);
+        crate::notify::update(|s| {
+            s.my_id = me;
+            s.focused = focused;
+            s.viewing = viewing;
+            s.my_voice = my_voice;
+        });
         match self.screen {
             Screen::Login => self.login_ui(ctx),
             Screen::Main => {
@@ -2454,10 +3222,11 @@ impl eframe::App for App {
                 }
                 self.gif_window(ctx);
                 self.modals(ctx);
-                self.call_banner(ctx);
+                self.call_overlay(ctx);
             }
         }
         self.toast_ui(ctx);
+        self.sync_avatars();
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

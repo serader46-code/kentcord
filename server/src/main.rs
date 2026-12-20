@@ -25,7 +25,10 @@ use std::{
 };
 use tokio::sync::{mpsc, RwLock};
 
-const MAX_UPLOAD: usize = 5 * 1024 * 1024;
+const MAX_UPLOAD: usize = 10 * 1024 * 1024;
+/// Keep attachments under this total so the free 1 GB Neon database never fills up.
+const STORAGE_HIGH: i64 = 750 * 1024 * 1024;
+const STORAGE_LOW: i64 = 600 * 1024 * 1024;
 const MAX_SERVER_MEMBERS: i64 = 10;
 
 #[derive(Clone)]
@@ -46,6 +49,7 @@ struct Hub {
 struct Conn {
     user_id: i64,
     username: String,
+    avatar: Option<i64>,
     tx: mpsc::Sender<Message>,
     voice: Option<i64>,
 }
@@ -68,7 +72,7 @@ impl Hub {
         self.conns
             .values()
             .filter(|c| seen.insert(c.user_id))
-            .map(|c| json!({"id": c.user_id, "username": c.username}))
+            .map(|c| json!({"id": c.user_id, "username": c.username, "avatar": c.avatar}))
             .collect()
     }
     fn voice_map(&self) -> HashMap<String, Vec<i64>> {
@@ -139,6 +143,8 @@ async fn main() {
         .route("/api/login", post(login))
         .route("/api/state", get(get_state))
         .route("/api/users/search", get(search_users))
+        .route("/api/users/{id}", get(get_user))
+        .route("/api/me/profile", post(update_profile))
         .route("/api/friends/request", post(friend_request))
         .route("/api/friends/accept", post(friend_accept))
         .route("/api/friends/remove", post(friend_remove))
@@ -221,6 +227,11 @@ async fn migrate(db: &PgPool) {
             attachment_id BIGINT REFERENCES attachments(id) ON DELETE SET NULL,
             created_at TIMESTAMPTZ NOT NULL DEFAULT now())",
         "CREATE INDEX IF NOT EXISTS messages_channel_idx ON messages(channel_id, id DESC)",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_id BIGINT REFERENCES attachments(id) ON DELETE SET NULL",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS bio TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE attachments ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE attachments ADD COLUMN IF NOT EXISTS size BIGINT NOT NULL DEFAULT 0",
+        "UPDATE attachments SET size = length(data) WHERE size = 0",
         // the old shared "everyone" server is gone
         "DELETE FROM channels WHERE server_id IS NULL AND kind <> 'dm'",
         "CREATE OR REPLACE FUNCTION can_access(ch BIGINT, uid BIGINT) RETURNS BOOLEAN AS $$
@@ -238,15 +249,16 @@ async fn migrate(db: &PgPool) {
 struct User {
     id: i64,
     username: String,
+    avatar: Option<i64>,
 }
 
 async fn user_by_token(db: &PgPool, token: &str) -> R<User> {
-    let row = sqlx::query("SELECT u.id, u.username FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=$1")
+    let row = sqlx::query("SELECT u.id, u.username, u.avatar_id FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=$1")
         .bind(token)
         .fetch_optional(db)
         .await?
         .ok_or(ApiErr(StatusCode::UNAUTHORIZED, "нужно войти".into()))?;
-    Ok(User { id: row.get("id"), username: row.get("username") })
+    Ok(User { id: row.get("id"), username: row.get("username"), avatar: row.get("avatar_id") })
 }
 
 async fn auth(db: &PgPool, h: &HeaderMap) -> R<User> {
@@ -298,6 +310,10 @@ async fn are_friends(db: &PgPool, a: i64, b: i64) -> R<bool> {
     .bind(b)
     .fetch_one(db)
     .await?)
+}
+
+fn user_json(r: &sqlx::postgres::PgRow) -> Value {
+    json!({"id": r.get::<i64,_>("id"), "username": r.get::<String,_>("username"), "avatar": r.get::<Option<i64>,_>("avatar_id")})
 }
 
 /// Tell clients to re-fetch /api/state (friends, servers, DMs changed).
@@ -393,7 +409,7 @@ async fn get_state(State(st): State<AppState>, h: HeaderMap) -> J {
     .collect();
 
     let rows = sqlx::query(
-        "SELECT u.id, u.username, f.status, f.requester FROM friendships f
+        "SELECT u.id, u.username, u.avatar_id, f.status, f.requester FROM friendships f
          JOIN users u ON u.id = CASE WHEN f.requester=$1 THEN f.addressee ELSE f.requester END
          WHERE f.requester=$1 OR f.addressee=$1 ORDER BY lower(u.username)",
     )
@@ -402,7 +418,7 @@ async fn get_state(State(st): State<AppState>, h: HeaderMap) -> J {
     .await?;
     let (mut friends, mut incoming, mut outgoing) = (vec![], vec![], vec![]);
     for r in rows {
-        let u = json!({"id": r.get::<i64,_>("id"), "username": r.get::<String,_>("username")});
+        let u = user_json(&r);
         let status: String = r.get("status");
         let requester: i64 = r.get("requester");
         if status == "accepted" {
@@ -415,7 +431,7 @@ async fn get_state(State(st): State<AppState>, h: HeaderMap) -> J {
     }
 
     let dms: Vec<Value> = sqlx::query(
-        "SELECT c.id AS channel_id, u.id AS uid, u.username,
+        "SELECT c.id AS channel_id, u.id AS uid, u.username, u.avatar_id,
                 (SELECT max(id) FROM messages WHERE channel_id=c.id) AS last
          FROM dm_members me JOIN channels c ON c.id=me.channel_id
          JOIN dm_members o ON o.channel_id=c.id AND o.user_id<>$1
@@ -428,13 +444,13 @@ async fn get_state(State(st): State<AppState>, h: HeaderMap) -> J {
     .iter()
     .map(|r| {
         json!({"channel_id": r.get::<i64,_>("channel_id"),
-               "user": {"id": r.get::<i64,_>("uid"), "username": r.get::<String,_>("username")},
+               "user": {"id": r.get::<i64,_>("uid"), "username": r.get::<String,_>("username"), "avatar": r.get::<Option<i64>,_>("avatar_id")},
                "last": r.get::<Option<i64>,_>("last")})
     })
     .collect();
 
     Ok(Json(json!({
-        "user": {"id": me.id, "username": me.username},
+        "user": {"id": me.id, "username": me.username, "avatar": me.avatar},
         "servers": servers, "friends": friends, "incoming": incoming, "outgoing": outgoing, "dms": dms
     })))
 }
@@ -451,17 +467,68 @@ async fn search_users(State(st): State<AppState>, h: HeaderMap, Query(q): Query<
         return Ok(Json(json!([])));
     }
     let rows = sqlx::query(
-        "SELECT id, username FROM users WHERE username ILIKE $1 || '%' AND id<>$2
+        "SELECT id, username, avatar_id FROM users WHERE username ILIKE $1 || '%' AND id<>$2
          ORDER BY length(username), lower(username) LIMIT 20",
     )
     .bind(&term)
     .bind(me.id)
     .fetch_all(&st.db)
     .await?;
-    Ok(Json(json!(rows
-        .iter()
-        .map(|r| json!({"id": r.get::<i64,_>("id"), "username": r.get::<String,_>("username")}))
-        .collect::<Vec<_>>())))
+    Ok(Json(json!(rows.iter().map(user_json).collect::<Vec<_>>())))
+}
+
+// ---------- profiles ----------
+async fn get_user(State(st): State<AppState>, h: HeaderMap, Path(id): Path<i64>) -> J {
+    auth(&st.db, &h).await?;
+    let r = sqlx::query("SELECT id, username, avatar_id, bio FROM users WHERE id=$1")
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or(ApiErr(StatusCode::NOT_FOUND, "нет такого пользователя".into()))?;
+    let mut v = user_json(&r);
+    v["bio"] = json!(r.get::<String,_>("bio"));
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct ProfileReq {
+    bio: Option<String>,
+    /// Some(id) = new avatar, Some(0) = remove
+    avatar_id: Option<i64>,
+}
+
+async fn update_profile(State(st): State<AppState>, h: HeaderMap, Json(p): Json<ProfileReq>) -> J {
+    let me = auth(&st.db, &h).await?;
+    if let Some(bio) = &p.bio {
+        let bio: String = bio.trim().chars().take(190).collect();
+        sqlx::query("UPDATE users SET bio=$1 WHERE id=$2").bind(bio).bind(me.id).execute(&st.db).await?;
+    }
+    if let Some(aid) = p.avatar_id {
+        if aid == 0 {
+            sqlx::query("UPDATE users SET avatar_id=NULL WHERE id=$1").bind(me.id).execute(&st.db).await?;
+        } else {
+            let ok: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM attachments WHERE id=$1 AND user_id=$2 AND mime LIKE 'image/%')")
+                .bind(aid)
+                .bind(me.id)
+                .fetch_one(&st.db)
+                .await?;
+            if !ok {
+                return Err(bad("аватарка должна быть картинкой"));
+            }
+            sqlx::query("UPDATE users SET avatar_id=$1 WHERE id=$2").bind(aid).bind(me.id).execute(&st.db).await?;
+        }
+    }
+    let r = sqlx::query("SELECT id, username, avatar_id, bio FROM users WHERE id=$1").bind(me.id).fetch_one(&st.db).await?;
+    let mut v = user_json(&r);
+    v["bio"] = json!(r.get::<String,_>("bio"));
+    let mut hub = st.hub.write().await;
+    for c in hub.conns.values_mut() {
+        if c.user_id == me.id {
+            c.avatar = r.get("avatar_id");
+        }
+    }
+    hub.broadcast(&json!({"t": "profile", "user": v}).to_string());
+    Ok(Json(v))
 }
 
 // ---------- friends ----------
@@ -639,13 +706,13 @@ async fn get_server(State(st): State<AppState>, h: HeaderMap, Path(id): Path<i64
         .map(|r| json!({"id": r.get::<i64,_>("id"), "name": r.get::<String,_>("name"), "kind": r.get::<String,_>("kind"), "server_id": id}))
         .collect();
     let members: Vec<Value> = sqlx::query(
-        "SELECT u.id, u.username FROM server_members m JOIN users u ON u.id=m.user_id WHERE m.server_id=$1 ORDER BY m.joined_at",
+        "SELECT u.id, u.username, u.avatar_id FROM server_members m JOIN users u ON u.id=m.user_id WHERE m.server_id=$1 ORDER BY m.joined_at",
     )
     .bind(id)
     .fetch_all(&st.db)
     .await?
     .iter()
-    .map(|r| json!({"id": r.get::<i64,_>("id"), "username": r.get::<String,_>("username")}))
+    .map(user_json)
     .collect();
     Ok(Json(json!({
         "id": s.get::<i64,_>("id"), "name": s.get::<String,_>("name"), "owner_id": s.get::<i64,_>("owner_id"),
@@ -752,8 +819,10 @@ struct Page {
     limit: Option<i64>,
 }
 
-const MSG_SELECT: &str = "SELECT m.id, m.channel_id, m.user_id, u.username, m.kind, m.content, m.attachment_id,
-    extract(epoch from m.created_at)::bigint AS ts FROM messages m JOIN users u ON u.id=m.user_id";
+const MSG_SELECT: &str = "SELECT m.id, m.channel_id, m.user_id, u.username, u.avatar_id, m.kind, m.content, m.attachment_id,
+    a.name AS file_name, a.size AS file_size, a.mime AS mime,
+    extract(epoch from m.created_at)::bigint AS ts FROM messages m JOIN users u ON u.id=m.user_id
+    LEFT JOIN attachments a ON a.id=m.attachment_id";
 
 fn msg_json(r: &sqlx::postgres::PgRow) -> Value {
     json!({
@@ -764,6 +833,10 @@ fn msg_json(r: &sqlx::postgres::PgRow) -> Value {
         "kind": r.get::<String,_>("kind"),
         "content": r.get::<String,_>("content"),
         "attachment_id": r.get::<Option<i64>,_>("attachment_id"),
+        "avatar": r.get::<Option<i64>,_>("avatar_id"),
+        "file_name": r.get::<Option<String>,_>("file_name"),
+        "file_size": r.get::<Option<i64>,_>("file_size"),
+        "mime": r.get::<Option<String>,_>("mime"),
         "ts": r.get::<i64,_>("ts"),
     })
 }
@@ -788,31 +861,90 @@ async fn list_messages(State(st): State<AppState>, h: HeaderMap, Path(id): Path<
 }
 
 // ---------- attachments ----------
-async fn upload(State(st): State<AppState>, h: HeaderMap, body: Bytes) -> J {
+#[derive(Deserialize)]
+struct UploadQ {
+    #[serde(default)]
+    name: String,
+}
+
+fn guess_mime(body: &[u8], name: &str) -> String {
+    match body.get(..4) {
+        Some([0xFF, 0xD8, 0xFF, _]) => return "image/jpeg".into(),
+        Some([0x89, b'P', b'N', b'G']) => return "image/png".into(),
+        Some([b'G', b'I', b'F', b'8']) => return "image/gif".into(),
+        _ => {}
+    }
+    if body.len() > 12 && &body[..4] == b"RIFF" && &body[8..12] == b"WEBP" {
+        return "image/webp".into();
+    }
+    let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "3gp" => "video/3gpp",
+        "mp3" => "audio/mpeg",
+        "ogg" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "zip" => "application/zip",
+        "apk" => "application/vnd.android.package-archive",
+        _ => "application/octet-stream",
+    }
+    .into()
+}
+
+async fn upload(State(st): State<AppState>, h: HeaderMap, Query(q): Query<UploadQ>, body: Bytes) -> J {
     let u = auth(&st.db, &h).await?;
     if body.is_empty() || body.len() > MAX_UPLOAD {
-        return Err(bad("файл больше 5 МБ"));
+        return Err(bad("файл больше 10 МБ"));
     }
-    let mime = match body.get(..4) {
-        Some([0xFF, 0xD8, 0xFF, _]) => "image/jpeg",
-        Some([0x89, b'P', b'N', b'G']) => "image/png",
-        Some([b'R', b'I', b'F', b'F']) => "image/webp",
-        _ => return Err(bad("можно только картинки (jpg/png/webp)")),
-    };
-    let id: i64 = sqlx::query_scalar("INSERT INTO attachments (user_id, mime, data) VALUES ($1,$2,$3) RETURNING id")
+    let name: String = q.name.chars().filter(|c| !c.is_control() && *c != '/' && *c != '\\').take(120).collect();
+    let mime = guess_mime(&body, &name);
+    let id: i64 = sqlx::query_scalar("INSERT INTO attachments (user_id, mime, data, name, size) VALUES ($1,$2,$3,$4,$5) RETURNING id")
         .bind(u.id)
-        .bind(mime)
+        .bind(&mime)
         .bind(body.as_ref())
+        .bind(&name)
+        .bind(body.len() as i64)
         .fetch_one(&st.db)
         .await?;
-    Ok(Json(json!({"id": id})))
+    trim_storage(&st.db, id).await;
+    Ok(Json(json!({"id": id, "mime": mime})))
+}
+
+/// If attachments take too much space, delete the oldest (never avatars or the newest upload).
+async fn trim_storage(db: &PgPool, keep: i64) {
+    let total: i64 = sqlx::query_scalar("SELECT COALESCE(sum(size),0)::bigint FROM attachments").fetch_one(db).await.unwrap_or(0);
+    if total <= STORAGE_HIGH {
+        return;
+    }
+    let to_free = total - STORAGE_LOW;
+    let res = sqlx::query(
+        "DELETE FROM attachments WHERE id IN (
+            SELECT id FROM (
+                SELECT id, size, sum(size) OVER (ORDER BY id) AS running FROM attachments
+                WHERE id <> $1 AND id NOT IN (SELECT avatar_id FROM users WHERE avatar_id IS NOT NULL)
+            ) t WHERE running - size < $2)",
+    )
+    .bind(keep)
+    .bind(to_free)
+    .execute(db)
+    .await;
+    if let Ok(r) = res {
+        eprintln!("storage trimmed: {} old files removed", r.rows_affected());
+    }
 }
 
 async fn download(State(st): State<AppState>, h: HeaderMap, Path(id): Path<i64>) -> R<Response> {
     let me = auth(&st.db, &h).await?;
     let row = sqlx::query(
-        "SELECT a.mime, a.data FROM attachments a WHERE a.id=$1 AND (a.user_id=$2 OR EXISTS (
-            SELECT 1 FROM messages m WHERE m.attachment_id=a.id AND can_access(m.channel_id, $2)))",
+        "SELECT a.mime, a.data, a.name FROM attachments a WHERE a.id=$1 AND (a.user_id=$2
+            OR EXISTS (SELECT 1 FROM users u WHERE u.avatar_id=a.id)
+            OR EXISTS (SELECT 1 FROM messages m WHERE m.attachment_id=a.id AND can_access(m.channel_id, $2)))",
     )
     .bind(id)
     .bind(me.id)
@@ -895,6 +1027,9 @@ enum ClientMsg {
         channel_id: i64,
     },
     VoiceLeave,
+    CallDecline {
+        channel_id: i64,
+    },
     Speaking {
         on: bool,
     },
@@ -913,16 +1048,16 @@ async fn ws_conn(st: AppState, user: User, sock: WebSocket) {
         hub.next_id += 1;
         let id = hub.next_id;
         let was_online = hub.conns.values().any(|c| c.user_id == user.id);
-        hub.conns.insert(id, Conn { user_id: user.id, username: user.username.clone(), tx: tx.clone(), voice: None });
+        hub.conns.insert(id, Conn { user_id: user.id, username: user.username.clone(), avatar: user.avatar, tx: tx.clone(), voice: None });
         let ready = json!({
             "t": "ready",
-            "user": {"id": user.id, "username": user.username},
+            "user": {"id": user.id, "username": user.username, "avatar": user.avatar},
             "online": hub.online(),
             "voice": hub.voice_map(),
         });
         let _ = tx.try_send(Message::Text(ready.to_string().into()));
         if !was_online {
-            hub.broadcast(&json!({"t":"presence","user":{"id":user.id,"username":user.username},"online":true}).to_string());
+            hub.broadcast(&json!({"t":"presence","user":{"id":user.id,"username":user.username,"avatar":user.avatar},"online":true}).to_string());
         }
         id
     };
@@ -985,6 +1120,7 @@ async fn handle_client_msg(st: &AppState, user: &User, conn_id: u64, cm: ClientM
             let kind = match kind.as_str() {
                 "gif" if content.starts_with("https://") && content.contains("giphy.com/") => "gif",
                 "image" if attachment_id.is_some() => "image",
+                "file" if attachment_id.is_some() => "file",
                 _ => "text",
             };
             if kind == "text" && (content.is_empty() || content.chars().count() > 2000) {
@@ -1028,6 +1164,15 @@ async fn handle_client_msg(st: &AppState, user: &User, conn_id: u64, cm: ClientM
             }
             let m = hub.voice_state_msg();
             hub.broadcast(&m);
+        }
+        ClientMsg::CallDecline { channel_id } => {
+            if !can_access(&st.db, user.id, channel_id).await.unwrap_or(false) {
+                return;
+            }
+            let members = channel_members(&st.db, channel_id).await;
+            let others: Vec<i64> = members.into_iter().filter(|m| *m != user.id).collect();
+            let m = json!({"t":"call_declined","channel_id":channel_id,"user_id":user.id}).to_string();
+            st.hub.read().await.send_to(&others, &m);
         }
         ClientMsg::VoiceLeave => {
             let mut hub = st.hub.write().await;

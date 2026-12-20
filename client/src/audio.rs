@@ -18,6 +18,7 @@ pub struct Shared {
     pub active: AtomicBool,
     pub transmit: AtomicBool, // send to server (in a voice channel)
     pub loopback: AtomicBool, // mic test: hear yourself
+    pub muted_users: Mutex<std::collections::HashSet<i64>>, // people you don't want to hear
     pub mic_level: AtomicU32, // f32 bits
     pub vad: AtomicU32,       // f32 bits
     pub volume: AtomicU32,    // f32 bits
@@ -114,6 +115,7 @@ impl Audio {
             active: AtomicBool::new(false),
             transmit: AtomicBool::new(false),
             loopback: AtomicBool::new(false),
+            muted_users: Mutex::new(Default::default()),
             mic_level: AtomicU32::new(0),
             vad: AtomicU32::new(0.015f32.to_bits()),
             volume: AtomicU32::new(1.0f32.to_bits()),
@@ -153,7 +155,7 @@ fn decoder_thread(sh: Arc<Shared>, rx: mpsc::Receiver<(i64, Vec<u8>)>) {
     let mut pcm = vec![0f32; FRAME * 6];
     let mut res = Vec::with_capacity(FRAME * 2);
     while let Ok((uid, pkt)) = rx.recv() {
-        if !sh.active.load(Ordering::Relaxed) {
+        if !sh.active.load(Ordering::Relaxed) || sh.muted_users.lock().map(|m| m.contains(&uid)).unwrap_or(false) {
             continue;
         }
         let s = sh.session.load(Ordering::Relaxed);

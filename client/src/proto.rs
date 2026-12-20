@@ -6,6 +6,18 @@ use std::collections::HashMap;
 pub struct UserInfo {
     pub id: i64,
     pub username: String,
+    #[serde(default)]
+    pub avatar: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+pub struct Profile {
+    pub id: i64,
+    pub username: String,
+    #[serde(default)]
+    pub avatar: Option<i64>,
+    #[serde(default)]
+    pub bio: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -26,6 +38,14 @@ pub struct Msg {
     pub kind: String,
     pub content: String,
     pub attachment_id: Option<i64>,
+    #[serde(default)]
+    pub avatar: Option<i64>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub file_size: Option<i64>,
+    #[serde(default)]
+    pub mime: Option<String>,
     pub ts: i64,
 }
 
@@ -93,6 +113,13 @@ pub enum ServerEv {
         on: bool,
     },
     Refresh,
+    Profile {
+        user: Profile,
+    },
+    CallDeclined {
+        channel_id: i64,
+        user_id: i64,
+    },
     ServerChanged {
         server_id: i64,
     },

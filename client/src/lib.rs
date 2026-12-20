@@ -3,7 +3,10 @@ mod app;
 mod audio;
 mod ime;
 mod net;
+mod notify;
+mod platform;
 mod proto;
+mod sound;
 
 pub use app::run;
 
