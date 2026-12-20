@@ -7,6 +7,7 @@ mod notify;
 mod platform;
 mod proto;
 mod sound;
+mod wallpaper;
 
 pub use app::run;
 

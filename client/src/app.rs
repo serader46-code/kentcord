@@ -31,9 +31,15 @@ struct Config {
     /// own colors: background, panels, accent, text
     #[serde(default)]
     custom: Option<[[u8; 3]; 4]>,
-    /// chat background: "" (plain), "gradient", "wallpaper"
+    /// chat background: "" / "preset" (built-in), "plain", "gradient" (own 4 colors), "wallpaper" (own picture)
     #[serde(default)]
     bg: String,
+    #[serde(default)]
+    preset: usize,
+    #[serde(default = "default_grad4")]
+    grad4: [[u8; 3]; 4],
+    #[serde(default = "default_one")]
+    pattern_k: f32,
     #[serde(default = "default_grad")]
     grad: [[u8; 3]; 2],
     #[serde(default)]
@@ -50,6 +56,12 @@ struct Config {
 
 fn default_grad() -> [[u8; 3]; 2] {
     [[88, 101, 242], [235, 69, 158]]
+}
+fn default_grad4() -> [[u8; 3]; 4] {
+    [[88, 101, 242], [235, 69, 158], [0, 168, 252], [168, 85, 247]]
+}
+fn default_one() -> f32 {
+    1.0
 }
 fn default_dim() -> f32 {
     0.55
@@ -375,6 +387,7 @@ fn text_bubble(
     time_col: Color32,
     open_profile: &mut Option<i64>,
     uid: i64,
+    grad: Option<egui::TextureId>,
 ) -> Rect {
     let pad = Vec2::new(12.0, 7.0);
     let wrap = max_w - pad.x * 2.0;
@@ -390,7 +403,16 @@ fn text_bubble(
     w = w.max(if inline { last_w + 8.0 + tg.size().x } else { tg.size().x });
     let h = name_h + g.size().y + if inline { 0.0 } else { tg.size().y + 2.0 };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h) + pad * 2.0, Sense::click());
-    p.rect_filled(rect, radius, fill);
+    match grad {
+        Some(tex) => {
+            p.add(egui::Shape::Rect(
+                egui::epaint::RectShape::filled(rect, radius, Color32::WHITE).with_texture(tex, Rect::from_min_max(Pos2::new(0.5, 0.25), Pos2::new(0.5, 0.75))),
+            ));
+        }
+        None => {
+            p.rect_filled(rect, radius, fill);
+        }
+    }
     let mut y = rect.top() + pad.y;
     if let Some(n) = ng {
         let nr = Rect::from_min_size(Pos2::new(rect.left() + pad.x, y), n.size());
@@ -590,6 +612,12 @@ pub struct App {
     call_started: Option<(i64, Instant)>,
     wall_ver: u32,
     grad_tex: Option<([[u8; 3]; 2], egui::TextureHandle)>,
+    wp_pattern: Option<egui::TextureHandle>,
+    wp_grad: Option<(([[u8; 3]; 4], i32), egui::TextureHandle)>,
+    wp_phase: f32,
+    wp_target: f32,
+    wp_previews: HashMap<usize, egui::TextureHandle>,
+    bubble_tex: Option<(Color32, egui::TextureHandle)>,
 
     ftab: FTab,
     fsearch: String,
@@ -677,6 +705,12 @@ impl App {
             call_started: None,
             wall_ver: 0,
             grad_tex: None,
+            wp_pattern: None,
+            wp_grad: None,
+            wp_phase: 0.0,
+            wp_target: 0.0,
+            wp_previews: HashMap::new(),
+            bubble_tex: None,
             cfg,
         };
         if start {
@@ -792,25 +826,35 @@ impl App {
         }
     }
 
-    /// Chat background (rounded card): plain color, gradient or wallpaper with dimming.
+    fn pattern_tex(&mut self, ctx: &egui::Context) -> egui::TextureId {
+        if self.wp_pattern.is_none() {
+            let img = crate::wallpaper::pattern_image(512);
+            let opts = egui::TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, ..egui::TextureOptions::LINEAR };
+            self.wp_pattern = Some(ctx.load_texture("wp_pattern", img, opts));
+        }
+        self.wp_pattern.as_ref().unwrap().id()
+    }
+
+    /// Vertical gradient for own bubbles (lighter at top), like Telegram.
+    fn bubble_grad(&mut self, ctx: &egui::Context) -> egui::TextureId {
+        let acc = th().accent;
+        if self.bubble_tex.as_ref().map(|x| x.0) != Some(acc) {
+            let img = egui::ColorImage { size: [1, 2], pixels: vec![mix(acc, Color32::WHITE, 0.16), mix(acc, Color32::BLACK, 0.12)] };
+            self.bubble_tex = Some((acc, ctx.load_texture("bubble_grad", img, egui::TextureOptions::LINEAR)));
+        }
+        self.bubble_tex.as_ref().unwrap().1.id()
+    }
+
+    /// Chat background (rounded card): built-in wallpaper, own gradient, own picture or plain.
     fn paint_bg(&mut self, ui: &egui::Ui, rect: Rect, radius: f32) {
-        let p = ui.painter();
-        let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        let ctx = ui.ctx().clone();
+        let p = ui.painter().clone();
         let r = egui::CornerRadius::same(radius as u8);
-        let textured = |tex: egui::TextureId, uv: Rect| egui::Shape::Rect(egui::epaint::RectShape::filled(rect, r, Color32::WHITE).with_texture(tex, uv));
-        match self.cfg.bg.as_str() {
-            "gradient" => {
-                let g = self.cfg.grad;
-                if self.grad_tex.as_ref().map(|x| x.0) != Some(g) {
-                    let (a, b) = (c(g[0][0], g[0][1], g[0][2]), c(g[1][0], g[1][1], g[1][2]));
-                    // 2x2 texture + linear filtering = smooth diagonal gradient
-                    let img = egui::ColorImage { size: [2, 2], pixels: vec![a, mix(a, b, 0.4), mix(a, b, 0.6), b] };
-                    let tex = ui.ctx().load_texture("bg_grad", img, egui::TextureOptions::LINEAR);
-                    self.grad_tex = Some((g, tex));
-                }
-                let tex = self.grad_tex.as_ref().unwrap().1.id();
-                p.add(textured(tex, Rect::from_min_max(Pos2::new(0.25, 0.25), Pos2::new(0.75, 0.75))));
-                p.rect_filled(rect, r, th().main.gamma_multiply(self.cfg.dim));
+        let textured = |tex: egui::TextureId, uv: Rect, tint: Color32| egui::Shape::Rect(egui::epaint::RectShape::filled(rect, r, tint).with_texture(tex, uv));
+        let (colors, light, alpha) = match self.cfg.bg.as_str() {
+            "plain" => {
+                p.rect_filled(rect, r, th().main);
+                return;
             }
             "wallpaper" => {
                 let path = self.cfg.wallpaper.clone().unwrap_or_default();
@@ -826,18 +870,44 @@ impl App {
                             let h = ia / ra;
                             Rect::from_min_max(Pos2::new(0.0, 0.5 - h / 2.0), Pos2::new(1.0, 0.5 + h / 2.0))
                         };
-                        p.add(textured(tex, uv));
+                        p.add(textured(tex, uv, Color32::WHITE));
                         p.rect_filled(rect, r, th().main.gamma_multiply(self.cfg.dim));
                     }
                     None => {
                         p.rect_filled(rect, r, th().main);
                     }
                 }
+                return;
             }
+            "gradient" => (self.cfg.grad4, true, 0.09),
             _ => {
-                let _ = full;
-                p.rect_filled(rect, r, th().main);
+                let pr = &crate::wallpaper::PRESETS[self.cfg.preset.min(crate::wallpaper::PRESETS.len() - 1)];
+                (pr.colors, pr.light_pattern, pr.alpha)
             }
+        };
+        // animated 4-color gradient
+        let q = (self.wp_phase * 400.0) as i32;
+        if self.wp_grad.as_ref().map(|x| x.0) != Some((colors, q)) {
+            let img = crate::wallpaper::gradient_image(colors, self.wp_phase, 40);
+            match self.wp_grad.as_mut() {
+                Some((k, tex)) => {
+                    tex.set(img, egui::TextureOptions::LINEAR);
+                    *k = (colors, q);
+                }
+                None => self.wp_grad = Some(((colors, q), ctx.load_texture("wp_grad", img, egui::TextureOptions::LINEAR))),
+            }
+        }
+        let gtex = self.wp_grad.as_ref().unwrap().1.id();
+        let inset = 0.5 / 40.0;
+        p.add(textured(gtex, Rect::from_min_max(egui::pos2(inset, inset), egui::pos2(1.0 - inset, 1.0 - inset)), Color32::WHITE));
+        // doodle pattern on top
+        let k = (alpha * self.cfg.pattern_k).clamp(0.0, 0.5);
+        if k > 0.001 {
+            let ptex = self.pattern_tex(&ctx);
+            let tile = 420.0;
+            let uv = Rect::from_min_size(Pos2::ZERO, rect.size() / tile);
+            let tint = if light { Color32::from_white_alpha((255.0 * k) as u8) } else { Color32::from_black_alpha((255.0 * k * 1.2).min(255.0) as u8) };
+            p.add(textured(ptex, uv, tint));
         }
     }
 
@@ -1140,6 +1210,9 @@ impl App {
                 let mine = message.user_id == self.my_id();
                 if self.current_chat() != Some(ch) && !mine {
                     *self.unread.entry(ch).or_default() += 1;
+                }
+                if self.current_chat() == Some(ch) {
+                    self.wp_target += 0.125; // gradient flows on every new message, like Telegram
                 }
                 if let Some(h) = self.home.as_mut() {
                     if let Some(d) = h.dms.iter_mut().find(|d| d.channel_id == ch) {
@@ -2097,6 +2170,7 @@ impl App {
         }
 
         // messages
+        let own_grad_tex = self.bubble_grad(&ctx);
         egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
             ui.multiply_opacity(a);
             egui::ScrollArea::vertical()
@@ -2133,6 +2207,7 @@ impl App {
                     }
                     let mut prev: Option<&Msg> = None;
                     let me_id = self.my_id();
+                    let own_grad = Some(own_grad_tex);
                     let pad = if mobile() { 8.0 } else { 18.0 };
                     let av = if mobile() { 34.0 } else { 38.0 };
                     let bubble_max = (ui.available_width() * if mobile() { 0.8 } else { 0.66 }).max(200.0);
@@ -2181,7 +2256,7 @@ impl App {
                                 let margin = if is_media { egui::Margin::same(0) } else { egui::Margin::symmetric(12, 7) };
                                 let show_name = !grouped && !mine && meta.dm_user.is_none();
                                 let bubble_rect = if m.kind == "text" {
-                                    text_bubble(ui, &m.content, &m.username, show_name, &short_time(m.ts), bubble_max, fill, radius, text_col, time_col, &mut open_profile, m.user_id)
+                                    text_bubble(ui, &m.content, &m.username, show_name, &short_time(m.ts), bubble_max, fill, radius, text_col, time_col, &mut open_profile, m.user_id, own_grad.filter(|_| mine))
                                 } else {
                                 egui::Frame::default().fill(fill).corner_radius(radius).inner_margin(margin).show(ui, |ui| {
                                     ui.set_max_width(bubble_max);
@@ -3171,13 +3246,56 @@ impl App {
             });
         }
         ui.add_space(10.0);
-        ui.label(RichText::new("ФОН ЧАТА").small().family(bf()).color(th().muted));
+        ui.label(RichText::new("ОБОИ ЧАТА").small().family(bf()).color(th().muted));
+        ui.add_space(2.0);
+        let ptex = self.pattern_tex(ctx);
+        let cur_bg = self.cfg.bg.clone();
+        let tile = Vec2::new(66.0, 100.0);
         ui.horizontal_wrapped(|ui| {
-            for (key, label) in [("", "Обычный"), ("gradient", "Градиент"), ("wallpaper", "Обои")] {
-                let sel = self.cfg.bg == key;
-                let fill = if sel { th().accent } else { th().hover };
-                if abutton(ui, label, fill, Vec2::new(96.0, 32.0)).clicked() {
-                    if key == "wallpaper" && self.cfg.wallpaper.is_none() {
+            ui.spacing_mut().item_spacing = Vec2::splat(8.0);
+            for (i, pr) in crate::wallpaper::PRESETS.iter().enumerate() {
+                let (rect, resp) = ui.allocate_exact_size(tile, Sense::click());
+                let hv = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+                let rect = rect.shrink(2.0 - 2.0 * hv);
+                let tex = self
+                    .wp_previews
+                    .entry(i)
+                    .or_insert_with(|| ctx.load_texture(format!("wp_prev{i}"), crate::wallpaper::gradient_image(pr.colors, 0.0, 24), egui::TextureOptions::LINEAR))
+                    .id();
+                let rr = egui::CornerRadius::same(14);
+                let p = ui.painter();
+                p.add(egui::Shape::Rect(egui::epaint::RectShape::filled(rect, rr, Color32::WHITE).with_texture(tex, Rect::from_min_max(egui::pos2(0.03, 0.03), egui::pos2(0.97, 0.97)))));
+                let tint = if pr.light_pattern { Color32::from_white_alpha((255.0 * pr.alpha * 1.6) as u8) } else { Color32::from_black_alpha((255.0 * pr.alpha * 1.8) as u8) };
+                p.add(egui::Shape::Rect(egui::epaint::RectShape::filled(rect, rr, tint).with_texture(ptex, Rect::from_min_size(Pos2::ZERO, rect.size() / 200.0))));
+                // fake bubbles for the preview
+                p.rect_filled(Rect::from_min_size(rect.left_top() + Vec2::new(8.0, 20.0), Vec2::new(34.0, 12.0)), 6.0, th().side.gamma_multiply(0.95));
+                p.rect_filled(Rect::from_min_size(rect.right_top() + Vec2::new(-44.0, 40.0), Vec2::new(36.0, 12.0)), 6.0, th().accent);
+                p.text(rect.center_bottom() - Vec2::new(0.0, 12.0), egui::Align2::CENTER_CENTER, pr.name, bold(11.0), if pr.light_pattern { Color32::WHITE } else { Color32::from_gray(30) });
+                let sel = (cur_bg.is_empty() || cur_bg == "preset") && self.cfg.preset == i;
+                if sel {
+                    p.rect_stroke(rect, rr, egui::Stroke::new(2.5_f32, th().text), egui::StrokeKind::Outside);
+                }
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.cfg.bg = "preset".into();
+                    self.cfg.preset = i;
+                    self.wp_target += 0.25;
+                    save_config(&self.cfg);
+                }
+            }
+            // own gradient / own picture / none
+            for (key, label, icon) in [("gradient", "Свой\nградиент", "🎨"), ("wallpaper", "Своя\nкартинка", "🖼"), ("plain", "Без\nобоев", "⬜")] {
+                let (rect, resp) = ui.allocate_exact_size(tile, Sense::click());
+                let hv = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+                let rect = rect.shrink(2.0 - 2.0 * hv);
+                let p = ui.painter();
+                p.rect_filled(rect, 14.0, th().input);
+                p.text(rect.center() - Vec2::new(0.0, 14.0), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(24.0), th().text);
+                p.text(rect.center() + Vec2::new(0.0, 22.0), egui::Align2::CENTER_CENTER, label, bold(11.0), th().muted);
+                if cur_bg == key {
+                    p.rect_stroke(rect, 14.0, egui::Stroke::new(2.5_f32, th().text), egui::StrokeKind::Outside);
+                }
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if key == "wallpaper" && (self.cfg.wallpaper.is_none() || cur_bg == "wallpaper") {
                         self.pick(Pick::Wallpaper);
                     } else {
                         self.cfg.bg = key.into();
@@ -3186,32 +3304,34 @@ impl App {
                 }
             }
         });
-        match self.cfg.bg.as_str() {
+        match cur_bg.as_str() {
             "gradient" => {
-                ui.horizontal(|ui| {
-                    for (i, label) in ["Сверху", "Снизу"].iter().enumerate() {
-                        ui.label(RichText::new(*label).color(th().muted));
-                        let g = self.cfg.grad[i];
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Цвета").color(th().muted));
+                    for i in 0..4 {
+                        let g = self.cfg.grad4[i];
                         let mut col = c(g[0], g[1], g[2]);
                         if ui.color_edit_button_srgba(&mut col).changed() {
-                            self.cfg.grad[i] = [col.r(), col.g(), col.b()];
+                            self.cfg.grad4[i] = [col.r(), col.g(), col.b()];
                             save_config(&self.cfg);
                         }
-                        ui.add_space(8.0);
                     }
                 });
             }
             "wallpaper" => {
-                if ui.button("🖼  Выбрать другую картинку").clicked() {
-                    self.pick(Pick::Wallpaper);
-                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Затемнение").color(th().muted));
+                    if ui.add(egui::Slider::new(&mut self.cfg.dim, 0.0..=0.9).show_value(false)).drag_stopped() {
+                        save_config(&self.cfg);
+                    }
+                });
             }
             _ => {}
         }
-        if !self.cfg.bg.is_empty() {
+        if cur_bg != "plain" && cur_bg != "wallpaper" {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Затемнение").color(th().muted));
-                if ui.add(egui::Slider::new(&mut self.cfg.dim, 0.0..=0.9).show_value(false)).drag_stopped() {
+                ui.label(RichText::new("Узор").color(th().muted));
+                if ui.add(egui::Slider::new(&mut self.cfg.pattern_k, 0.0..=2.5).show_value(false)).drag_stopped() {
                     save_config(&self.cfg);
                 }
             });
@@ -3392,6 +3512,11 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events(ctx);
         self.poll_picks();
+        if (self.wp_target - self.wp_phase).abs() > 0.0005 {
+            let dt = ctx.input(|i| i.stable_dt).min(0.05);
+            self.wp_phase += (self.wp_target - self.wp_phase) * (1.0 - (-dt * 4.0).exp());
+            ctx.request_repaint();
+        }
         #[cfg(target_os = "android")]
         if self.picking.is_some() {
             ctx.request_repaint_after(Duration::from_millis(300));

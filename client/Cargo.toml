@@ -25,6 +25,7 @@ cpal = "0.16"
 opus = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rfd = "0.15"
