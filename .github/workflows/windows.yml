@@ -1,0 +1,36 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+    paths: ["client/**", ".github/workflows/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client
+      - name: Build
+        working-directory: client
+        run: cargo build --release
+      - name: Rename
+        run: copy client\target\release\kentcord.exe Kentcord.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kentcord-windows
+          path: Kentcord.exe
+      - name: Publish to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Kentcord (последняя сборка)
+          files: Kentcord.exe
+          make_latest: true
