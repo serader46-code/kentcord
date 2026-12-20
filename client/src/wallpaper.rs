@@ -29,7 +29,25 @@ pub const PRESETS: [Preset; 10] = [
     p("Небо", [[194, 233, 251], [161, 196, 253], [224, 195, 252], [142, 197, 252]], false, 0.07),
 ];
 
+/// Make a preset fit the app theme: deep, slightly richer colors for dark themes,
+/// airy pastel ones for light themes (like Telegram's day/night wallpapers).
+pub fn adapt(colors: [[u8; 3]; 4], dark: bool) -> [[u8; 3]; 4] {
+    colors.map(|c| {
+        let [r, g, b] = c.map(|x| x as f32 / 255.0);
+        let l = 0.299 * r + 0.587 * g + 0.114 * b;
+        if dark {
+            // keep the hue, push saturation a bit, bring brightness down to ~0.13–0.30
+            let sat = |x: f32| (l + (x - l) * 1.25).clamp(0.0, 1.0);
+            let k = 0.30 / l.max(0.30) * 0.85;
+            [sat(r), sat(g), sat(b)].map(|x| ((x * k).powf(1.05) * 255.0).clamp(0.0, 255.0) as u8)
+        } else {
+            [r, g, b].map(|x| ((x * 0.55 + 0.45) * 255.0) as u8)
+        }
+    })
+}
+
 /// Soft gradient between 4 color points (inverse-distance blend), rotated by `phase` (0..1).
+/// Light ordered dithering hides 8-bit banding.
 pub fn gradient_image(colors: [[u8; 3]; 4], phase: f32, n: usize) -> egui::ColorImage {
     let base = [(0.22f32, 0.18f32), (0.82, 0.28), (0.74, 0.84), (0.18, 0.72)];
     let a = phase * TAU;
@@ -49,13 +67,17 @@ pub fn gradient_image(colors: [[u8; 3]; 4], phase: f32, n: usize) -> egui::Color
             let mut wsum = 0.0;
             for (k, (px, py)) in pts.iter().enumerate() {
                 let d2 = (x - px).powi(2) + (y - py).powi(2);
-                let w = 1.0 / (d2 + 0.02).powf(1.6);
+                let q = d2 + 0.02;
+                let w = 1.0 / (q * q.sqrt());
                 for ch in 0..3 {
                     acc[ch] += colors[k][ch] as f32 * w;
                 }
                 wsum += w;
             }
-            pixels.push(egui::Color32::from_rgb((acc[0] / wsum) as u8, (acc[1] / wsum) as u8, (acc[2] / wsum) as u8));
+            const BAYER: [f32; 16] = [0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0];
+            let d = BAYER[(j % 4) * 4 + (i % 4)] / 16.0 - 0.5;
+            let px = |v: f32| (v / wsum + d).round().clamp(0.0, 255.0) as u8;
+            pixels.push(egui::Color32::from_rgb(px(acc[0]), px(acc[1]), px(acc[2])));
         }
     }
     egui::ColorImage { size: [n, n], pixels }
@@ -71,9 +93,12 @@ impl Rng {
     }
 }
 
-/// White line-art doodles on transparent, tileable.
-pub fn pattern_image(size: u32) -> egui::ColorImage {
-    let mut pm = Pixmap::new(size, size).unwrap();
+/// White line-art doodles on transparent, tileable. Designed on a 512-unit tile and rendered
+/// at `px` real pixels so it stays crisp on high-density phone screens.
+pub fn pattern_image(px: u32) -> egui::ColorImage {
+    let size = 512u32;
+    let k = px as f32 / size as f32;
+    let mut pm = Pixmap::new(px, px).unwrap();
     let mut paint = Paint::default();
     paint.set_color_rgba8(255, 255, 255, 255);
     paint.anti_alias = true;
@@ -92,14 +117,17 @@ pub fn pattern_image(size: u32) -> egui::ColorImage {
             // draw with wrap-around so the tile repeats seamlessly
             for ox in [-1.0f32, 0.0, 1.0] {
                 for oy in [-1.0f32, 0.0, 1.0] {
-                    let t = Transform::from_translate(x + ox * size as f32, y + oy * size as f32).pre_rotate(rot).pre_scale(scale, scale);
+                    let t = Transform::from_scale(k, k)
+                        .pre_translate(x + ox * size as f32, y + oy * size as f32)
+                        .pre_rotate(rot)
+                        .pre_scale(scale, scale);
                     pm.stroke_path(&path, &paint, &stroke, t, None);
                 }
             }
         }
     }
     // tiny-skia stores premultiplied RGBA
-    egui::ColorImage::from_rgba_premultiplied([size as usize, size as usize], pm.data())
+    egui::ColorImage::from_rgba_premultiplied([px as usize, px as usize], pm.data())
 }
 
 /// One doodle centered at (0,0), roughly 30px across.

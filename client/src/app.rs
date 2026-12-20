@@ -612,7 +612,7 @@ pub struct App {
     call_started: Option<(i64, Instant)>,
     wall_ver: u32,
     grad_tex: Option<([[u8; 3]; 2], egui::TextureHandle)>,
-    wp_pattern: Option<egui::TextureHandle>,
+    wp_pattern: Option<(u32, egui::TextureHandle)>,
     wp_grad: Option<(([[u8; 3]; 4], i32), egui::TextureHandle)>,
     wp_phase: f32,
     wp_target: f32,
@@ -826,13 +826,22 @@ impl App {
         }
     }
 
+    /// Pattern tile size in points (on screen).
+    const TILE: f32 = 380.0;
+
     fn pattern_tex(&mut self, ctx: &egui::Context) -> egui::TextureId {
-        if self.wp_pattern.is_none() {
-            let img = crate::wallpaper::pattern_image(512);
-            let opts = egui::TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, ..egui::TextureOptions::LINEAR };
-            self.wp_pattern = Some(ctx.load_texture("wp_pattern", img, opts));
+        // render the tile at the real screen resolution (crisp on phones), max 2048px
+        let px = ((Self::TILE * ctx.pixels_per_point()).round() as u32).clamp(256, 2048);
+        if self.wp_pattern.as_ref().map(|x| x.0) != Some(px) {
+            let img = crate::wallpaper::pattern_image(px);
+            let opts = egui::TextureOptions {
+                wrap_mode: egui::TextureWrapMode::Repeat,
+                mipmap_mode: Some(egui::TextureFilter::Linear),
+                ..egui::TextureOptions::LINEAR
+            };
+            self.wp_pattern = Some((px, ctx.load_texture("wp_pattern", img, opts)));
         }
-        self.wp_pattern.as_ref().unwrap().id()
+        self.wp_pattern.as_ref().unwrap().1.id()
     }
 
     /// Vertical gradient for own bubbles (lighter at top), like Telegram.
@@ -879,16 +888,21 @@ impl App {
                 }
                 return;
             }
-            "gradient" => (self.cfg.grad4, true, 0.09),
+            "gradient" => {
+                let l: u32 = self.cfg.grad4.iter().map(|c| c[0] as u32 + c[1] as u32 + c[2] as u32).sum();
+                (self.cfg.grad4, l < 4 * 384, 0.09)
+            }
             _ => {
                 let pr = &crate::wallpaper::PRESETS[self.cfg.preset.min(crate::wallpaper::PRESETS.len() - 1)];
-                (pr.colors, pr.light_pattern, pr.alpha)
+                let dark = !th().light;
+                // follow the theme: night version for dark themes, day version for light ones
+                (crate::wallpaper::adapt(pr.colors, dark), dark, if dark { pr.alpha * 0.9 + 0.02 } else { pr.alpha + 0.01 })
             }
         };
         // animated 4-color gradient
         let q = (self.wp_phase * 400.0) as i32;
         if self.wp_grad.as_ref().map(|x| x.0) != Some((colors, q)) {
-            let img = crate::wallpaper::gradient_image(colors, self.wp_phase, 40);
+            let img = crate::wallpaper::gradient_image(colors, self.wp_phase, GRAD_N);
             match self.wp_grad.as_mut() {
                 Some((k, tex)) => {
                     tex.set(img, egui::TextureOptions::LINEAR);
@@ -898,14 +912,13 @@ impl App {
             }
         }
         let gtex = self.wp_grad.as_ref().unwrap().1.id();
-        let inset = 0.5 / 40.0;
+        let inset = 0.5 / GRAD_N as f32;
         p.add(textured(gtex, Rect::from_min_max(egui::pos2(inset, inset), egui::pos2(1.0 - inset, 1.0 - inset)), Color32::WHITE));
         // doodle pattern on top
         let k = (alpha * self.cfg.pattern_k).clamp(0.0, 0.5);
         if k > 0.001 {
             let ptex = self.pattern_tex(&ctx);
-            let tile = 420.0;
-            let uv = Rect::from_min_size(Pos2::ZERO, rect.size() / tile);
+            let uv = Rect::from_min_size(Pos2::ZERO, rect.size() / Self::TILE);
             let tint = if light { Color32::from_white_alpha((255.0 * k) as u8) } else { Color32::from_black_alpha((255.0 * k * 1.2).min(255.0) as u8) };
             p.add(textured(ptex, uv, tint));
         }
@@ -3257,20 +3270,21 @@ impl App {
                 let (rect, resp) = ui.allocate_exact_size(tile, Sense::click());
                 let hv = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
                 let rect = rect.shrink(2.0 - 2.0 * hv);
+                let dark = !th().light;
                 let tex = self
                     .wp_previews
-                    .entry(i)
-                    .or_insert_with(|| ctx.load_texture(format!("wp_prev{i}"), crate::wallpaper::gradient_image(pr.colors, 0.0, 24), egui::TextureOptions::LINEAR))
+                    .entry(i * 2 + dark as usize)
+                    .or_insert_with(|| ctx.load_texture(format!("wp_prev{i}_{dark}"), crate::wallpaper::gradient_image(crate::wallpaper::adapt(pr.colors, dark), 0.0, 48), egui::TextureOptions::LINEAR))
                     .id();
                 let rr = egui::CornerRadius::same(14);
                 let p = ui.painter();
                 p.add(egui::Shape::Rect(egui::epaint::RectShape::filled(rect, rr, Color32::WHITE).with_texture(tex, Rect::from_min_max(egui::pos2(0.03, 0.03), egui::pos2(0.97, 0.97)))));
-                let tint = if pr.light_pattern { Color32::from_white_alpha((255.0 * pr.alpha * 1.6) as u8) } else { Color32::from_black_alpha((255.0 * pr.alpha * 1.8) as u8) };
+                let tint = if dark { Color32::from_white_alpha((255.0 * pr.alpha * 1.5) as u8) } else { Color32::from_black_alpha((255.0 * pr.alpha * 1.6) as u8) };
                 p.add(egui::Shape::Rect(egui::epaint::RectShape::filled(rect, rr, tint).with_texture(ptex, Rect::from_min_size(Pos2::ZERO, rect.size() / 200.0))));
                 // fake bubbles for the preview
                 p.rect_filled(Rect::from_min_size(rect.left_top() + Vec2::new(8.0, 20.0), Vec2::new(34.0, 12.0)), 6.0, th().side.gamma_multiply(0.95));
                 p.rect_filled(Rect::from_min_size(rect.right_top() + Vec2::new(-44.0, 40.0), Vec2::new(36.0, 12.0)), 6.0, th().accent);
-                p.text(rect.center_bottom() - Vec2::new(0.0, 12.0), egui::Align2::CENTER_CENTER, pr.name, bold(11.0), if pr.light_pattern { Color32::WHITE } else { Color32::from_gray(30) });
+                p.text(rect.center_bottom() - Vec2::new(0.0, 12.0), egui::Align2::CENTER_CENTER, pr.name, bold(11.0), if dark { Color32::WHITE } else { Color32::from_gray(30) });
                 let sel = (cur_bg.is_empty() || cur_bg == "preset") && self.cfg.preset == i;
                 if sel {
                     p.rect_stroke(rect, rr, egui::Stroke::new(2.5_f32, th().text), egui::StrokeKind::Outside);
@@ -3416,6 +3430,9 @@ fn fstyle() -> crate::ime::FieldStyle {
     let t = th();
     crate::ime::FieldStyle { bg: t.input, text: t.text, hint: t.muted, accent: t.accent }
 }
+
+/// Resolution of the 4-color gradient texture (smooth + dithered, cheap to regenerate while animating).
+const GRAD_N: usize = 128;
 
 fn short_time(ts: i64) -> String {
     use chrono::{Local, TimeZone};
