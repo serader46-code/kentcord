@@ -2,7 +2,9 @@
 //! Everything mono 48 kHz internally; tiny linear resampler to device rates.
 use crate::net::{Cmd, CmdTx};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, Sample as _, SizedSample};
+use cpal::{FromSample, SizedSample};
+#[allow(unused_imports)]
+use cpal::Sample as _;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
