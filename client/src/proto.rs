@@ -1,0 +1,67 @@
+//! Shared data types between server JSON and the UI.
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct UserInfo {
+    pub id: i64,
+    pub username: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Channel {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Msg {
+    pub id: i64,
+    pub channel_id: i64,
+    pub user_id: i64,
+    pub username: String,
+    pub kind: String,
+    pub content: String,
+    pub attachment_id: Option<i64>,
+    pub ts: i64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct GifItem {
+    pub preview: String,
+    pub url: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ServerEv {
+    Ready {
+        user: UserInfo,
+        online: Vec<UserInfo>,
+        voice: HashMap<String, Vec<i64>>,
+    },
+    Presence {
+        user: UserInfo,
+        online: bool,
+    },
+    Message {
+        message: Msg,
+    },
+    ChannelCreated {
+        channel: Channel,
+    },
+    VoiceState {
+        voice: HashMap<String, Vec<i64>>,
+    },
+    Speaking {
+        user_id: i64,
+        on: bool,
+    },
+    Pong,
+}
+
+/// JSON object keys are strings; convert to channel ids.
+pub fn voice_map(m: HashMap<String, Vec<i64>>) -> HashMap<i64, Vec<i64>> {
+    m.into_iter().filter_map(|(k, v)| k.parse().ok().map(|k| (k, v))).collect()
+}

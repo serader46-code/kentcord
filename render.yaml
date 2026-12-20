@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: kentcord
+    runtime: rust
+    plan: free
+    region: frankfurt
+    rootDir: server
+    buildCommand: cargo build --release
+    startCommand: ./target/release/kentcord-server
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: INVITE_CODE
+        sync: false
+      - key: GIPHY_API_KEY
+        sync: false
