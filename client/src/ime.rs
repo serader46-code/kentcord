@@ -25,14 +25,18 @@ pub static APP: std::sync::OnceLock<winit::platform::android::activity::AndroidA
 impl Ime {
     /// Draws a single-line field. Returns true when Enter/Send was pressed.
     #[cfg(not(target_os = "android"))]
-    pub fn field(&mut self, ui: &mut egui::Ui, id: &str, value: &mut String, hint: &str, password: bool, width: f32, _st: &FieldStyle) -> bool {
-        let r = ui.add(
-            egui::TextEdit::singleline(value)
-                .id_salt(id)
-                .hint_text(hint)
-                .password(password)
-                .desired_width(width),
-        );
+    pub fn field(&mut self, ui: &mut egui::Ui, id: &str, value: &mut String, hint: &str, password: bool, width: f32, st: &FieldStyle) -> bool {
+        let r = egui::Frame::default().fill(st.bg).corner_radius(12.0).inner_margin(egui::Margin::symmetric(12, 9)).show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .id_salt(id)
+                    .hint_text(hint)
+                    .password(password)
+                    .frame(false)
+                    .desired_width(width - 24.0),
+            )
+        });
+        let r = r.inner;
         r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
     }
 
@@ -58,12 +62,12 @@ impl Ime {
             // GameTextInput doesn't wake egui, so poll while the keyboard is up.
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         }
-        let h = 40.0;
+        let h = 44.0;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
         let p = ui.painter();
-        p.rect_filled(rect, 8.0, st.bg);
+        p.rect_filled(rect, 14.0, st.bg);
         if active {
-            p.rect_stroke(rect, 8.0, egui::Stroke::new(1.5_f32, st.accent), egui::StrokeKind::Inside);
+            p.rect_stroke(rect, 14.0, egui::Stroke::new(1.5_f32, st.accent), egui::StrokeKind::Inside);
         }
         let shown = if value.is_empty() {
             hint.to_string()

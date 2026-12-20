@@ -344,7 +344,7 @@ fn row(ui: &mut egui::Ui, h: f32, selected: bool) -> (egui::Response, Rect) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered() || selected, 0.12);
     let bg = if selected { th().selected } else { mix(th().selected.gamma_multiply(0.0), th().hover, hover) };
-    ui.painter().rect_filled(rect.shrink2(Vec2::new(6.0, 1.0)), 6.0, bg);
+    ui.painter().rect_filled(rect.shrink2(Vec2::new(6.0, 1.5)), 12.0, bg);
     (resp.on_hover_cursor(egui::CursorIcon::PointingHand), rect)
 }
 
@@ -354,9 +354,68 @@ fn abutton(ui: &mut egui::Ui, text: &str, fill: Color32, size: Vec2) -> egui::Re
     let t = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
     let press = if resp.is_pointer_button_down_on() { 0.97 } else { 1.0 };
     let r = Rect::from_center_size(rect.center(), rect.size() * press);
-    ui.painter().rect_filled(r, 8.0, mix(fill, Color32::WHITE, t * 0.12));
-    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(15.0), Color32::WHITE);
+    let rad = (r.height() / 2.0).min(14.0);
+    ui.painter().rect_filled(r, rad, mix(fill, Color32::WHITE, t * 0.12));
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, text, bold(14.5), Color32::WHITE);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Chat bubble for a text message, sized exactly to its content (time sits on the last line if it fits).
+#[allow(clippy::too_many_arguments)]
+fn text_bubble(
+    ui: &mut egui::Ui,
+    text: &str,
+    name: &str,
+    show_name: bool,
+    time: &str,
+    max_w: f32,
+    fill: Color32,
+    radius: egui::CornerRadius,
+    text_col: Color32,
+    time_col: Color32,
+    open_profile: &mut Option<i64>,
+    uid: i64,
+) -> Rect {
+    let pad = Vec2::new(12.0, 7.0);
+    let wrap = max_w - pad.x * 2.0;
+    let size = if mobile() { 16.5 } else { 15.0 };
+    let p = ui.painter().clone();
+    let g = p.layout(text.to_string(), egui::FontId::proportional(size), text_col, wrap);
+    let tg = p.layout_no_wrap(time.to_string(), egui::FontId::proportional(11.0), time_col);
+    let ng = show_name.then(|| p.layout_no_wrap(name.to_string(), bold(13.5), name_color(name)));
+    let last_w = g.rows.last().map(|r| r.rect.width()).unwrap_or(0.0);
+    let inline = last_w + 8.0 + tg.size().x <= wrap;
+    let name_h = ng.as_ref().map(|n| n.size().y + 2.0).unwrap_or(0.0);
+    let mut w = g.size().x.max(ng.as_ref().map(|n| n.size().x).unwrap_or(0.0));
+    w = w.max(if inline { last_w + 8.0 + tg.size().x } else { tg.size().x });
+    let h = name_h + g.size().y + if inline { 0.0 } else { tg.size().y + 2.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h) + pad * 2.0, Sense::click());
+    p.rect_filled(rect, radius, fill);
+    let mut y = rect.top() + pad.y;
+    if let Some(n) = ng {
+        let nr = Rect::from_min_size(Pos2::new(rect.left() + pad.x, y), n.size());
+        p.galley(nr.min, n, Color32::WHITE);
+        if ui.interact(nr, ui.id().with(("name", uid, rect.top() as i32)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            *open_profile = Some(uid);
+        }
+        y += name_h;
+    }
+    let gh = g.size().y;
+    p.galley(Pos2::new(rect.left() + pad.x, y), g, text_col);
+    let tpos = if inline {
+        Pos2::new(rect.right() - pad.x - tg.size().x, y + gh - tg.size().y - 1.0)
+    } else {
+        Pos2::new(rect.right() - pad.x - tg.size().x, y + gh + 2.0)
+    };
+    p.galley(tpos, tg, time_col);
+    let txt = text.to_string();
+    resp.context_menu(|ui| {
+        if ui.button("📋 Копировать").clicked() {
+            ui.ctx().copy_text(txt.clone());
+            ui.close_menu();
+        }
+    });
+    rect
 }
 
 /// Small flat text/icon button.
@@ -366,7 +425,7 @@ fn ibutton(ui: &mut egui::Ui, text: &str, color: Color32, size: f32) -> egui::Re
     let (rect, resp) = ui.allocate_exact_size(s, Sense::click());
     let t = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
     if t > 0.0 {
-        ui.painter().rect_filled(rect, 6.0, th().hover.gamma_multiply(t));
+        ui.painter().rect_filled(rect, rect.height() / 2.0, th().hover.gamma_multiply(t));
     }
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -398,7 +457,7 @@ fn section(ui: &mut egui::Ui, text: &str) {
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.add_space(10.0);
-        ui.label(RichText::new(text).small().strong().color(th().muted));
+        ui.label(RichText::new(text).small().family(bf()).color(th().muted));
     });
     ui.add_space(2.0);
 }
@@ -530,6 +589,7 @@ pub struct App {
     uploading: i32,
     call_started: Option<(i64, Instant)>,
     wall_ver: u32,
+    grad_tex: Option<([[u8; 3]; 2], egui::TextureHandle)>,
 
     ftab: FTab,
     fsearch: String,
@@ -544,6 +604,7 @@ impl App {
         let (net, ev) = net::spawn(cc.egui_ctx.clone(), vin_tx);
         let audio = audio::Audio::new(net.clone(), vin_rx);
         let mut cfg = load_config();
+        setup_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, &cfg);
         if let Some(v) = cfg.vad {
             audio.shared.set_vad(v);
@@ -615,6 +676,7 @@ impl App {
             uploading: 0,
             call_started: None,
             wall_ver: 0,
+            grad_tex: None,
             cfg,
         };
         if start {
@@ -730,32 +792,33 @@ impl App {
         }
     }
 
-    /// Chat background: plain color, gradient or wallpaper with dimming.
-    fn paint_bg(&mut self, ui: &egui::Ui) {
-        let rect = ui.max_rect();
+    /// Chat background (rounded card): plain color, gradient or wallpaper with dimming.
+    fn paint_bg(&mut self, ui: &egui::Ui, rect: Rect, radius: f32) {
         let p = ui.painter();
+        let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        let r = egui::CornerRadius::same(radius as u8);
+        let textured = |tex: egui::TextureId, uv: Rect| egui::Shape::Rect(egui::epaint::RectShape::filled(rect, r, Color32::WHITE).with_texture(tex, uv));
         match self.cfg.bg.as_str() {
             "gradient" => {
-                let [a, b] = self.cfg.grad;
-                let (ca, cb) = (c(a[0], a[1], a[2]), c(b[0], b[1], b[2]));
-                let mut mesh = egui::Mesh::default();
-                let i = mesh.vertices.len() as u32;
-                for (pos, col) in [(rect.left_top(), ca), (rect.right_top(), mix(ca, cb, 0.35)), (rect.right_bottom(), cb), (rect.left_bottom(), mix(ca, cb, 0.65))] {
-                    mesh.colored_vertex(pos, col);
+                let g = self.cfg.grad;
+                if self.grad_tex.as_ref().map(|x| x.0) != Some(g) {
+                    let (a, b) = (c(g[0][0], g[0][1], g[0][2]), c(g[1][0], g[1][1], g[1][2]));
+                    // 2x2 texture + linear filtering = smooth diagonal gradient
+                    let img = egui::ColorImage { size: [2, 2], pixels: vec![a, mix(a, b, 0.4), mix(a, b, 0.6), b] };
+                    let tex = ui.ctx().load_texture("bg_grad", img, egui::TextureOptions::LINEAR);
+                    self.grad_tex = Some((g, tex));
                 }
-                mesh.add_triangle(i, i + 1, i + 2);
-                mesh.add_triangle(i, i + 2, i + 3);
-                p.add(mesh);
-                p.rect_filled(rect, 0.0, th().main.gamma_multiply(self.cfg.dim));
+                let tex = self.grad_tex.as_ref().unwrap().1.id();
+                p.add(textured(tex, Rect::from_min_max(Pos2::new(0.25, 0.25), Pos2::new(0.75, 0.75))));
+                p.rect_filled(rect, r, th().main.gamma_multiply(self.cfg.dim));
             }
             "wallpaper" => {
                 let path = self.cfg.wallpaper.clone().unwrap_or_default();
                 let key = format!("wall:{}:{}", self.wall_ver, path);
                 match self.images.get_local(&key, &path, &self.net) {
                     Some((tex, size)) => {
-                        // cover-crop
-                        let ra = rect.width() / rect.height();
-                        let ia = size.x / size.y;
+                        let ra = rect.width() / rect.height().max(1.0);
+                        let ia = size.x / size.y.max(1.0);
                         let uv = if ia > ra {
                             let w = ra / ia;
                             Rect::from_min_max(Pos2::new(0.5 - w / 2.0, 0.0), Pos2::new(0.5 + w / 2.0, 1.0))
@@ -763,16 +826,17 @@ impl App {
                             let h = ia / ra;
                             Rect::from_min_max(Pos2::new(0.0, 0.5 - h / 2.0), Pos2::new(1.0, 0.5 + h / 2.0))
                         };
-                        p.image(tex, rect, uv, Color32::WHITE);
-                        p.rect_filled(rect, 0.0, th().main.gamma_multiply(self.cfg.dim));
+                        p.add(textured(tex, uv));
+                        p.rect_filled(rect, r, th().main.gamma_multiply(self.cfg.dim));
                     }
                     None => {
-                        p.rect_filled(rect, 0.0, th().main);
+                        p.rect_filled(rect, r, th().main);
                     }
                 }
             }
             _ => {
-                p.rect_filled(rect, 0.0, th().main);
+                let _ = full;
+                p.rect_filled(rect, r, th().main);
             }
         }
     }
@@ -1233,29 +1297,53 @@ impl App {
             ctx.request_repaint();
         }
         egui::CentralPanel::default().frame(egui::Frame::default().fill(th().dark)).show(ctx, |ui| {
+            // soft colored blobs behind the card
+            let r = ui.max_rect();
+            let tt = self.started.elapsed().as_secs_f32();
+            if tt < 30.0 {
+                ctx.request_repaint_after(Duration::from_millis(33));
+            }
+            let p = ui.painter();
+            for (i, col) in [th().accent, c(235, 69, 158), c(0, 168, 252)].iter().enumerate() {
+                let fi = i as f32;
+                let cx = r.center().x + (tt * 0.25 + fi * 2.1).sin() * r.width() * 0.3;
+                let cy = r.center().y + (tt * 0.2 + fi * 1.3).cos() * r.height() * 0.3;
+                for k in 0..24 {
+                    let rad = 300.0 - k as f32 * 11.0;
+                    p.circle_filled(Pos2::new(cx, cy), rad, col.gamma_multiply(0.012 * a));
+                }
+            }
             ui.multiply_opacity(a);
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     let top = if mobile() { 40.0 } else { (ui.available_height() / 2.0 - 220.0).max(30.0) };
                     ui.add_space(top + (1.0 - a) * 30.0);
-                    let w = (ui.available_width() - 32.0).clamp(260.0, 380.0);
-                    egui::Frame::default().fill(th().main).inner_margin(24.0).corner_radius(12.0).show(ui, |ui| {
+                    let w = (ui.available_width() - 96.0).clamp(220.0, 380.0);
+                    egui::Frame::default()
+                        .fill(th().main.gamma_multiply(0.94))
+                        .inner_margin(28.0)
+                        .corner_radius(26.0)
+                        .shadow(egui::Shadow { offset: [0, 12], blur: 40, spread: 0, color: Color32::from_black_alpha(120) })
+                        .show(ui, |ui| {
                         ui.set_width(w);
                         ui.vertical_centered(|ui| {
                             let (r, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
                             ui.painter().rect_filled(r, 18.0, th().accent);
                             ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "K", egui::FontId::proportional(36.0), Color32::WHITE);
                             ui.add_space(8.0);
-                            ui.label(RichText::new("KENTCORD").size(24.0).strong().color(th().text));
+                            ui.label(RichText::new("KENTCORD").size(24.0).family(bf()).color(th().text));
                             ui.label(RichText::new(if self.l_register { "Создай аккаунт" } else { "С возвращением!" }).color(th().muted));
                         });
                         ui.add_space(14.0);
-                        let st = fstyle();
+                        let mut st = fstyle();
+                        st.bg = th().dark;
                         let mut enter = false;
                         let ime = &mut self.ime;
                         let mut field = |ui: &mut egui::Ui, id: &str, label: &str, val: &mut String, pass: bool| {
-                            ui.label(RichText::new(label).small().strong().color(th().muted));
-                            enter |= ime.field(ui, id, val, "", pass, w, &st);
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.label(RichText::new(label).small().family(bf()).color(th().muted));
+                                enter |= ime.field(ui, id, val, "", pass, w, &st);
+                            });
                             ui.add_space(8.0);
                         };
                         field(ui, "l_url", "АДРЕС СЕРВЕРА", &mut self.cfg.url, false);
@@ -1317,17 +1405,21 @@ impl App {
         match self.nav {
             Nav::Friends => {
                 let a = self.anim_in(ctx);
-                egui::TopBottomPanel::top("friends_header")
-                    .frame(egui::Frame::default().fill(th().main).inner_margin(egui::Margin::symmetric(16, 10)))
-                    .show(ctx, |ui| self.friends_tabs(ui));
-                egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 8))).show(ctx, |ui| {
-                    let full = ui.max_rect().expand2(Vec2::new(16.0, 8.0));
-                    let bg_ui = ui.new_child(egui::UiBuilder::new().max_rect(full));
-                    self.paint_bg(&bg_ui);
-                    ui.multiply_opacity(a);
-                    ui.add_space((1.0 - a) * 12.0);
-                    self.friends_body(ui);
-                });
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.outer_margin(egui::Margin { left: 0, right: 8, top: 8, bottom: 8 }))
+                    .show(ctx, |ui| {
+                        let card = ui.max_rect();
+                        self.paint_bg(ui, card, 18.0);
+                        egui::TopBottomPanel::top("friends_header")
+                            .show_separator_line(false)
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(18, 12)))
+                            .show_inside(ui, |ui| self.friends_tabs(ui));
+                        egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 4))).show_inside(ui, |ui| {
+                            ui.multiply_opacity(a);
+                            ui.add_space((1.0 - a) * 12.0);
+                            self.friends_body(ui);
+                        });
+                    });
             }
             _ => match self.current_chat() {
                 Some(ch) => self.chat_ui(ctx, ch),
@@ -1344,7 +1436,8 @@ impl App {
         egui::SidePanel::left("rail")
             .exact_width(72.0)
             .resizable(false)
-            .frame(egui::Frame::default().fill(th().dark).inner_margin(egui::Margin::symmetric(0, 10)))
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 10)))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.vertical_centered(|ui| {
@@ -1410,12 +1503,14 @@ impl App {
 
     fn sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("sidebar")
-            .exact_width(240.0)
+            .exact_width(248.0)
             .resizable(false)
-            .frame(egui::Frame::default().fill(th().side))
+            .show_separator_line(false)
+            .frame(egui::Frame::default().fill(th().side).corner_radius(18.0).outer_margin(egui::Margin { left: 0, right: 8, top: 8, bottom: 8 }))
             .show(ctx, |ui| {
                 egui::TopBottomPanel::bottom("me_panel")
-                    .frame(egui::Frame::default().fill(th().dark).inner_margin(8.0))
+                    .show_separator_line(false)
+                    .frame(egui::Frame::default().fill(th().dark.gamma_multiply(0.7)).corner_radius(14.0).outer_margin(6.0).inner_margin(8.0))
                     .show_inside(ui, |ui| self.me_panel(ui));
                 match self.nav {
                     Nav::Server(s) => self.server_sidebar(ui, s),
@@ -1426,9 +1521,8 @@ impl App {
 
     fn home_sidebar(&mut self, ui: &mut egui::Ui) {
         egui::Frame::default().inner_margin(egui::Margin::symmetric(14, 14)).show(ui, |ui| {
-            ui.label(RichText::new("Личные сообщения").strong().size(16.0).color(th().text));
+            ui.label(RichText::new("Личные сообщения").family(bf()).size(16.0).color(th().text));
         });
-        ui.separator();
         ui.add_space(6.0);
         let sel = self.nav == Nav::Friends;
         let (resp, rect) = row(ui, 42.0, sel);
@@ -1490,7 +1584,7 @@ impl App {
         };
         egui::Frame::default().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&d.name).strong().size(16.0).color(th().text));
+                ui.label(RichText::new(&d.name).family(bf()).size(16.0).color(th().text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ibutton(ui, "⚙", th().muted, 16.0).on_hover_text("настройки сервера").clicked() {
                         self.modal = Modal::ServerSettings(s);
@@ -1498,7 +1592,6 @@ impl App {
                 });
             });
         });
-        ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.channel_list(ui, &d, 32.0));
     }
 
@@ -1509,7 +1602,7 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add_space(10.0);
-                ui.label(RichText::new(if kind == "text" { "ТЕКСТОВЫЕ КАНАЛЫ" } else { "ГОЛОСОВЫЕ КАНАЛЫ" }).small().strong().color(th().muted));
+                ui.label(RichText::new(if kind == "text" { "ТЕКСТОВЫЕ КАНАЛЫ" } else { "ГОЛОСОВЫЕ КАНАЛЫ" }).small().family(bf()).color(th().muted));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(8.0);
                     if ibutton(ui, "+", th().muted, 18.0).on_hover_text("создать канал").clicked() {
@@ -1583,9 +1676,10 @@ impl App {
     fn members_panel(&mut self, ctx: &egui::Context, s: i64) {
         let Some(d) = self.servers.get(&s).cloned() else { return };
         egui::SidePanel::right("members")
-            .exact_width(220.0)
+            .exact_width(230.0)
             .resizable(false)
-            .frame(egui::Frame::default().fill(th().side).inner_margin(egui::Margin::symmetric(8, 12)))
+            .show_separator_line(false)
+            .frame(egui::Frame::default().fill(th().side).corner_radius(18.0).outer_margin(egui::Margin { left: 0, right: 8, top: 8, bottom: 8 }).inner_margin(egui::Margin::symmetric(8, 12)))
             .show(ctx, |ui| {
                 let on: Vec<&UserInfo> = d.members.iter().filter(|m| self.online.contains(&m.id)).collect();
                 let off: Vec<&UserInfo> = d.members.iter().filter(|m| !self.online.contains(&m.id)).collect();
@@ -1616,7 +1710,7 @@ impl App {
             let title = self.voice_title(v);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("Голос подключён").color(GREEN).strong().small());
+                    ui.label(RichText::new("Голос подключён").color(GREEN).family(bf()).small());
                     ui.label(RichText::new(title).small().color(th().muted));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1635,7 +1729,7 @@ impl App {
                 let id = self.my_id();
                 self.open_profile(id);
             }
-            ui.label(RichText::new(&me).strong().color(th().text));
+            ui.label(RichText::new(&me).family(bf()).color(th().text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.voice_buttons(ui));
         });
     }
@@ -1665,7 +1759,7 @@ impl App {
     fn friends_tabs(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             if !mobile() {
-                ui.label(RichText::new("👥  Друзья").strong().size(16.0).color(th().text));
+                ui.label(RichText::new("👥  Друзья").family(bf()).size(16.0).color(th().text));
                 ui.add_space(10.0);
             }
             let n = self.incoming_count();
@@ -1725,7 +1819,7 @@ impl App {
                 }
                 for u in &h.incoming {
                     let (_, rect) = row(ui, 56.0, false);
-                    self.user_line(ui, rect, u, "Хочет добавить тебя в друзья");
+                    self.user_line(ui, rect, u, if mobile() { "заявка" } else { "Хочет добавить тебя в друзья" });
                     let mut ui2 = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(14.0, 10.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
                     if abutton(&mut ui2, "Отклонить", th().hover, Vec2::new(90.0, 32.0)).clicked() {
                         let _ = self.net.send(Cmd::FriendRemove(u.id));
@@ -1746,7 +1840,7 @@ impl App {
             }
             FTab::Add => {
                 ui.add_space(6.0);
-                ui.label(RichText::new("ДОБАВИТЬ В ДРУЗЬЯ").strong().color(th().text));
+                ui.label(RichText::new("ДОБАВИТЬ В ДРУЗЬЯ").family(bf()).color(th().text));
                 ui.label(RichText::new("Введи ник — увидишь совпадения ниже.").color(th().muted));
                 ui.add_space(6.0);
                 let w = ui.available_width();
@@ -1861,11 +1955,26 @@ impl App {
         let title = if meta.dm_user.is_some() { meta.title.clone() } else { format!("# {}", meta.title) };
         let hint = if meta.dm_user.is_some() { format!("Написать @{}", meta.title) } else { format!("Написать в #{}", meta.title) };
 
+        if mobile() {
+            self.mobile_voice_bar(ctx);
+        }
+        let mut open_full = None;
+        let mut open_profile: Option<i64> = None;
+        let mut open_file: Option<(i64, String, String)> = None;
+        let mut load_older = None;
+        let gap = if mobile() { 0 } else { 8 };
+        let card_r = if mobile() { 0.0 } else { 18.0 };
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.outer_margin(egui::Margin { left: 0, right: gap, top: gap, bottom: gap }))
+            .show(ctx, |ui| {
+        let card = ui.max_rect();
+        self.paint_bg(ui, card, card_r);
         // header
         egui::TopBottomPanel::top("chat_header")
-            .exact_height(if mobile() { 56.0 } else { 48.0 })
-            .frame(egui::Frame::default().fill(th().main).inner_margin(egui::Margin::symmetric(if mobile() { 6 } else { 16 }, 0)))
-            .show(ctx, |ui| {
+            .exact_height(if mobile() { 58.0 } else { 54.0 })
+            .show_separator_line(false)
+            .frame(egui::Frame::default().fill(th().main.gamma_multiply(0.92)).corner_radius(egui::CornerRadius { nw: card_r as u8, ne: card_r as u8, sw: 0, se: 0 }).inner_margin(egui::Margin::symmetric(if mobile() { 6 } else { 18 }, 0)))
+            .show_inside(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     if mobile() && ibutton(ui, "⬅", th().text, 22.0).clicked() {
                         self.mobile_back();
@@ -1874,7 +1983,7 @@ impl App {
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
                         paint_avatar(ui.painter(), r.center(), 13.0, u.id, &u.username, Some(self.online.contains(&u.id)), 0.0, th().main);
                     }
-                    ui.label(RichText::new(&title).strong().size(if mobile() { 18.0 } else { 16.0 }).color(th().text));
+                    ui.label(RichText::new(&title).family(bf()).size(if mobile() { 18.0 } else { 16.0 }).color(th().text));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if meta.server.is_some() && !mobile() {
                             if ibutton(ui, "👥", if self.show_members { th().text } else { th().muted }, 17.0).on_hover_text("участники").clicked() {
@@ -1889,7 +1998,7 @@ impl App {
                                 if let Some((c, t)) = self.call_started {
                                     if c == ch {
                                         let secs = t.elapsed().as_secs();
-                                        ui.label(RichText::new(format!("🔊 {:02}:{:02}", secs / 60, secs % 60)).color(GREEN).strong());
+                                        ui.label(RichText::new(format!("🔊 {:02}:{:02}", secs / 60, secs % 60)).color(GREEN).family(bf()));
                                         ui.ctx().request_repaint_after(Duration::from_millis(500));
                                     }
                                 }
@@ -1915,15 +2024,11 @@ impl App {
                 });
             });
 
-        // mobile voice bar
-        if mobile() {
-            self.mobile_voice_bar(ctx);
-        }
-
         // input
         egui::TopBottomPanel::bottom("chat_input_panel")
-            .frame(egui::Frame::default().fill(th().main).inner_margin(egui::Margin { left: 10, right: 10, top: 6, bottom: 10 }))
-            .show(ctx, |ui| {
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 12 }))
+            .show_inside(ui, |ui| {
                 if self.uploading > 0 {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -1936,7 +2041,9 @@ impl App {
                             self.pick(Pick::Attach(ch));
                         }
                         let w = ui.available_width() - 100.0;
-                        let enter = self.ime.field(ui, "chat", &mut self.input, &hint, false, w, &fstyle());
+                        let mut st = fstyle();
+                        st.bg = th().input;
+                        let enter = self.ime.field(ui, "chat", &mut self.input, &hint, false, w, &st);
                         if ibutton(ui, "GIF", th().text, 15.0).clicked() {
                             self.toggle_gif();
                         }
@@ -1947,7 +2054,12 @@ impl App {
                     });
                     return;
                 }
-                egui::Frame::default().fill(th().input).corner_radius(10.0).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                egui::Frame::default()
+                    .fill(th().input)
+                    .corner_radius(24.0)
+                    .shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(60) })
+                    .inner_margin(egui::Margin::symmetric(14, 9))
+                    .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if ibutton(ui, "➕", th().muted, 16.0).on_hover_text("фото, видео или файл (до 10 МБ); скрин — Ctrl+V").clicked() {
                             self.pick(Pick::Attach(ch));
@@ -1985,12 +2097,7 @@ impl App {
         }
 
         // messages
-        let mut open_full = None;
-        let mut open_profile: Option<i64> = None;
-        let mut open_file: Option<(i64, String, String)> = None;
-        let mut load_older = None;
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-            self.paint_bg(ui);
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
             ui.multiply_opacity(a);
             egui::ScrollArea::vertical()
                 .stick_to_bottom(true)
@@ -2016,137 +2123,188 @@ impl App {
                             if let Some(u) = &meta.dm_user {
                                 let (r, _) = ui.allocate_exact_size(Vec2::splat(80.0), Sense::hover());
                                 paint_avatar(ui.painter(), r.center(), 38.0, u.id, &u.username, None, 0.0, th().main);
-                                ui.label(RichText::new(&u.username).size(22.0).strong().color(th().text));
+                                ui.label(RichText::new(&u.username).size(22.0).family(bf()).color(th().text));
                                 ui.label(RichText::new(format!("Это начало вашей переписки с {}", u.username)).color(th().muted));
                             } else {
-                                ui.label(RichText::new(format!("Добро пожаловать в #{}!", meta.title)).size(20.0).strong().color(th().text));
+                                ui.label(RichText::new(format!("Добро пожаловать в #{}!", meta.title)).size(20.0).family(bf()).color(th().text));
                                 ui.label(RichText::new("Это начало канала.").color(th().muted));
                             }
                         });
                     }
                     let mut prev: Option<&Msg> = None;
-                    let pad = if mobile() { 10.0 } else { 16.0 };
-                    let av = if mobile() { 36.0 } else { 40.0 };
-                    for m in msgs {
+                    let me_id = self.my_id();
+                    let pad = if mobile() { 8.0 } else { 18.0 };
+                    let av = if mobile() { 34.0 } else { 38.0 };
+                    let bubble_max = (ui.available_width() * if mobile() { 0.8 } else { 0.66 }).max(200.0);
+                    for (idx, m) in msgs.iter().enumerate() {
                         let grouped = prev.is_some_and(|p| p.user_id == m.user_id && m.ts - p.ts < 300);
-                        let appear = self.arrived.get(&m.id).map(|t| ease(t.elapsed().as_secs_f32() / 0.25)).unwrap_or(1.0);
+                        let last_in_group = msgs.get(idx + 1).is_none_or(|n| n.user_id != m.user_id || n.ts - m.ts >= 300);
+                        let mine = m.user_id == me_id;
+                        let appear = self.arrived.get(&m.id).map(|t| ease(t.elapsed().as_secs_f32() / 0.28)).unwrap_or(1.0);
                         if appear < 1.0 {
                             animating = true;
                         }
+                        if !grouped {
+                            ui.add_space(8.0);
+                        }
                         ui.scope(|ui| {
                             ui.multiply_opacity(appear);
-                            ui.add_space((1.0 - appear) * 10.0);
-                            ui.horizontal_top(|ui| {
+                            ui.add_space((1.0 - appear) * 12.0);
+                            let layout = if mine { egui::Layout::right_to_left(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Min) };
+                            ui.with_layout(layout, |ui| {
                                 ui.add_space(pad);
-                                let (rect, aresp) = ui.allocate_exact_size(Vec2::new(av, if grouped { 2.0 } else { av }), Sense::click());
-                                if !grouped {
-                                    paint_avatar(ui.painter(), rect.center(), av / 2.0 - 1.0, m.user_id, &m.username, None, 0.0, th().main);
-                                    if aresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                // reserve a column for the avatar; it's drawn at the bubble's bottom afterwards
+                                let av_x = if !mine {
+                                    let (rect, _) = ui.allocate_exact_size(Vec2::new(av, 1.0), Sense::hover());
+                                    ui.add_space(6.0);
+                                    Some(rect.center().x)
+                                } else {
+                                    None
+                                };
+                                let r_big = 18u8;
+                                let r_small = 6u8;
+                                let radius = if mine {
+                                    egui::CornerRadius { nw: r_big, ne: if grouped { r_small } else { r_big }, sw: r_big, se: if last_in_group { r_small } else { r_small } }
+                                } else {
+                                    egui::CornerRadius { nw: if grouped { r_small } else { r_big }, ne: r_big, sw: if last_in_group { r_small } else { r_small }, se: r_big }
+                                };
+                                let is_media = matches!(m.kind.as_str(), "gif" | "image");
+                                let fill = if is_media {
+                                    Color32::TRANSPARENT
+                                } else if mine {
+                                    th().accent
+                                } else {
+                                    th().side.gamma_multiply(0.96)
+                                };
+                                let text_col = if mine { Color32::WHITE } else { th().msg };
+                                let time_col = if mine { Color32::from_white_alpha(170) } else { th().muted };
+                                let margin = if is_media { egui::Margin::same(0) } else { egui::Margin::symmetric(12, 7) };
+                                let show_name = !grouped && !mine && meta.dm_user.is_none();
+                                let bubble_rect = if m.kind == "text" {
+                                    text_bubble(ui, &m.content, &m.username, show_name, &short_time(m.ts), bubble_max, fill, radius, text_col, time_col, &mut open_profile, m.user_id)
+                                } else {
+                                egui::Frame::default().fill(fill).corner_radius(radius).inner_margin(margin).show(ui, |ui| {
+                                    ui.set_max_width(bubble_max);
+                                    ui.with_layout(egui::Layout::top_down(if mine { egui::Align::Max } else { egui::Align::Min }), |ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        if !grouped && !mine && meta.dm_user.is_none() {
+                                            if ui
+                                                .add(egui::Label::new(RichText::new(&m.username).family(bf()).size(13.5).color(name_color(&m.username))).sense(Sense::click()))
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                open_profile = Some(m.user_id);
+                                            }
+                                        }
+                                        let max_w = bubble_max;
+                                        match m.kind.as_str() {
+                                            "gif" => {
+                                                let key = format!("gif:{}", m.content);
+                                                match self.images.get(&key, &m.content, false, FetchMode::Gif, &self.net, now_ms) {
+                                                    Some((tex, size, anim)) => {
+                                                        animating |= anim && ui.is_rect_visible(ui.cursor());
+                                                        let s = if size.x > max_w { size * (max_w / size.x) } else { size };
+                                                        ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(tex, s)).corner_radius(14.0));
+                                                    }
+                                                    None if self.images.failed(&key) => {
+                                                        ui.label(RichText::new("[гифка не загрузилась]").color(th().muted));
+                                                    }
+                                                    None => {
+                                                        ui.add_sized([200.0f32.min(max_w), 120.0], egui::Spinner::new());
+                                                    }
+                                                }
+                                            }
+                                            "file" => match m.attachment_id {
+                                                Some(aid) => {
+                                                    let name = m.file_name.clone().unwrap_or_else(|| "файл".into());
+                                                    let mime = m.mime.clone().unwrap_or_default();
+                                                    let icon = if mime.starts_with("video/") {
+                                                        "🎬"
+                                                    } else if mime.starts_with("audio/") {
+                                                        "🎵"
+                                                    } else if mime.starts_with("image/") {
+                                                        "🖼"
+                                                    } else {
+                                                        "📄"
+                                                    };
+                                                    let size = m.file_size.unwrap_or(0) as f64;
+                                                    let size_s = if size > 1048576.0 { format!("{:.1} МБ", size / 1048576.0) } else { format!("{:.0} КБ", (size / 1024.0).max(1.0)) };
+                                                    ui.horizontal(|ui| {
+                                                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::click());
+                                                        let hv = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+                                                        let bg = if mine { Color32::from_white_alpha((40.0 + 30.0 * hv) as u8) } else { mix(th().accent, Color32::WHITE, hv * 0.15) };
+                                                        ui.painter().circle_filled(r.center(), 21.0, bg);
+                                                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(19.0), Color32::WHITE);
+                                                        if resp.on_hover_text("скачать и открыть").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                                            open_file = Some((aid, name.clone(), mime.clone()));
+                                                        }
+                                                        ui.vertical(|ui| {
+                                                            ui.set_max_width((max_w - 70.0).max(80.0));
+                                                            ui.add(egui::Label::new(RichText::new(&name).family(bf()).color(text_col)).truncate());
+                                                            ui.label(RichText::new(size_s).small().color(time_col));
+                                                        });
+                                                    });
+                                                }
+                                                None => {
+                                                    ui.label(RichText::new("[файл удалён — место на сервере кончилось]").color(time_col));
+                                                }
+                                            },
+                                            "image" => {
+                                                if let Some(aid) = m.attachment_id {
+                                                    let key = format!("img:{aid}");
+                                                    let url = format!("{}/api/attachments/{aid}", self.cfg.url);
+                                                    match self.images.get(&key, &url, true, FetchMode::Thumb, &self.net, now_ms) {
+                                                        Some((tex, size, _)) => {
+                                                            let s = if size.x > max_w { size * (max_w / size.x) } else { size };
+                                                            let r = ui
+                                                                .add(egui::Image::from_texture(egui::load::SizedTexture::new(tex, s)).corner_radius(14.0).sense(Sense::click()))
+                                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                                .on_hover_text("открыть оригинал");
+                                                            if r.clicked() {
+                                                                open_full = Some(aid);
+                                                            }
+                                                        }
+                                                        None if self.images.failed(&key) => {
+                                                            ui.label(RichText::new("[фото не загрузилось]").color(th().muted));
+                                                        }
+                                                        None => {
+                                                            ui.add_sized([260.0f32.min(max_w), 150.0], egui::Spinner::new());
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            _ => {
+                                                // text + time on the same line when it fits (Telegram-style)
+                                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Max).with_main_wrap(true), |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                                    ui.add(egui::Label::new(RichText::new(&m.content).size(if mobile() { 16.5 } else { 15.0 }).color(text_col)).wrap().selectable(!mobile()));
+                                                    ui.add(egui::Label::new(RichText::new(short_time(m.ts)).size(11.0).color(time_col)).selectable(false));
+                                                });
+                                            }
+                                        }
+                                        if m.kind != "text" && (!is_media || last_in_group) {
+                                            ui.label(RichText::new(short_time(m.ts)).size(11.0).color(if is_media { th().muted } else { time_col }));
+                                        }
+                                    });
+                                }).response.rect
+                                };
+                                if let (Some(x), true) = (av_x, last_in_group) {
+                                    let c = Pos2::new(x, bubble_rect.bottom() - av / 2.0);
+                                    paint_avatar(ui.painter(), c, av / 2.0 - 1.0, m.user_id, &m.username, None, 0.0, th().main);
+                                    let r = ui.interact(Rect::from_center_size(c, Vec2::splat(av)), ui.id().with(("av", m.id)), Sense::click());
+                                    if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                         open_profile = Some(m.user_id);
                                     }
                                 }
-                                ui.add_space(8.0);
-                                ui.vertical(|ui| {
-                                    ui.set_max_width(ui.available_width() - pad);
-                                    if !grouped {
-                                        ui.horizontal(|ui| {
-                                            if ui.add(egui::Label::new(RichText::new(&m.username).strong().color(name_color(&m.username))).sense(Sense::click())).clicked() {
-                                                open_profile = Some(m.user_id);
-                                            }
-                                            ui.label(RichText::new(fmt_time(m.ts)).small().color(th().muted));
-                                        });
-                                    }
-                                    let max_w = ui.available_width();
-                                    match m.kind.as_str() {
-                                        "gif" => {
-                                            let key = format!("gif:{}", m.content);
-                                            match self.images.get(&key, &m.content, false, FetchMode::Gif, &self.net, now_ms) {
-                                                Some((tex, size, anim)) => {
-                                                    animating |= anim && ui.is_rect_visible(ui.cursor());
-                                                    let s = if size.x > max_w { size * (max_w / size.x) } else { size };
-                                                    ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(tex, s)).corner_radius(8.0));
-                                                }
-                                                None if self.images.failed(&key) => {
-                                                    ui.label(RichText::new("[гифка не загрузилась]").color(th().muted));
-                                                }
-                                                None => {
-                                                    ui.add_sized([200.0f32.min(max_w), 120.0], egui::Spinner::new());
-                                                }
-                                            }
-                                        }
-                                        "file" => match m.attachment_id {
-                                            Some(aid) => {
-                                                let name = m.file_name.clone().unwrap_or_else(|| "файл".into());
-                                                let mime = m.mime.clone().unwrap_or_default();
-                                                let icon = if mime.starts_with("video/") {
-                                                    "🎬"
-                                                } else if mime.starts_with("audio/") {
-                                                    "🎵"
-                                                } else if mime.starts_with("image/") {
-                                                    "🖼"
-                                                } else {
-                                                    "📄"
-                                                };
-                                                let size = m.file_size.unwrap_or(0) as f64;
-                                                let size_s = if size > 1048576.0 { format!("{:.1} МБ", size / 1048576.0) } else { format!("{:.0} КБ", (size / 1024.0).max(1.0)) };
-                                                egui::Frame::default().fill(th().side).corner_radius(10.0).inner_margin(10.0).show(ui, |ui| {
-                                                    ui.set_max_width(max_w.min(380.0));
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(RichText::new(icon).size(26.0));
-                                                        ui.vertical(|ui| {
-                                                            ui.add(egui::Label::new(RichText::new(&name).color(Color32::from_rgb(0, 168, 252))).truncate());
-                                                            ui.label(RichText::new(size_s).small().color(th().muted));
-                                                        });
-                                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                            let label = if mime.starts_with("video/") || mime.starts_with("audio/") { "▶" } else { "⬇" };
-                                                            if abutton(ui, label, th().accent, Vec2::new(40.0, 36.0)).on_hover_text("скачать и открыть").clicked() {
-                                                                open_file = Some((aid, name.clone(), mime.clone()));
-                                                            }
-                                                        });
-                                                    });
-                                                });
-                                            }
-                                            None => {
-                                                ui.label(RichText::new("[файл удалён — место на сервере кончилось]").color(th().muted));
-                                            }
-                                        },
-                                        "image" => {
-                                            if let Some(aid) = m.attachment_id {
-                                                let key = format!("img:{aid}");
-                                                let url = format!("{}/api/attachments/{aid}", self.cfg.url);
-                                                match self.images.get(&key, &url, true, FetchMode::Thumb, &self.net, now_ms) {
-                                                    Some((tex, size, _)) => {
-                                                        let s = if size.x > max_w { size * (max_w / size.x) } else { size };
-                                                        let r = ui
-                                                            .add(egui::Image::from_texture(egui::load::SizedTexture::new(tex, s)).corner_radius(8.0).sense(Sense::click()))
-                                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                            .on_hover_text("открыть оригинал");
-                                                        if r.clicked() {
-                                                            open_full = Some(aid);
-                                                        }
-                                                    }
-                                                    None if self.images.failed(&key) => {
-                                                        ui.label(RichText::new("[скрин не загрузился]").color(th().muted));
-                                                    }
-                                                    None => {
-                                                        ui.add_sized([260.0f32.min(max_w), 150.0], egui::Spinner::new());
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        _ => {
-                                            ui.add(egui::Label::new(RichText::new(&m.content).color(th().msg)).wrap().selectable(!mobile()));
-                                        }
-                                    }
-                                });
                             });
                         });
-                        ui.add_space(if grouped { 2.0 } else { 8.0 });
+                        ui.add_space(3.0);
                         prev = Some(m);
                     }
                     ui.add_space(8.0);
                 });
         });
+            });
         if let Some(aid) = open_full {
             let _ = self.net.send(Cmd::OpenFile { attachment_id: aid, name: format!("kentcord_{aid}.jpg"), mime: "image/jpeg".into() });
         }
@@ -2255,8 +2413,9 @@ impl App {
     fn mobile_top_bar(&mut self, ctx: &egui::Context, title: &str, back: bool, action: Option<&str>) -> bool {
         let mut act = false;
         egui::TopBottomPanel::top("m_top")
-            .exact_height(56.0)
-            .frame(egui::Frame::default().fill(th().side).inner_margin(egui::Margin::symmetric(8, 0)))
+            .exact_height(60.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::default().fill(th().main).inner_margin(egui::Margin::symmetric(10, 0)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     if back && ibutton(ui, "⬅", th().text, 22.0).clicked() {
@@ -2265,7 +2424,7 @@ impl App {
                     if !back {
                         ui.add_space(8.0);
                     }
-                    ui.label(RichText::new(title).strong().size(20.0).color(th().text));
+                    ui.label(RichText::new(title).family(bf()).size(22.0).color(th().text));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(a) = action {
                             act = ibutton(ui, a, th().text, 20.0).clicked();
@@ -2282,12 +2441,13 @@ impl App {
         let Some(v) = self.my_voice else { return };
         let title = self.voice_title(v);
         egui::TopBottomPanel::bottom("m_voice")
-            .exact_height(52.0)
-            .frame(egui::Frame::default().fill(th().dark).inner_margin(egui::Margin::symmetric(12, 0)))
+            .exact_height(60.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::default().fill(GREEN.gamma_multiply(0.16)).corner_radius(18.0).outer_margin(egui::Margin::symmetric(10, 4)).inner_margin(egui::Margin::symmetric(14, 0)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("В голосе").color(GREEN).strong().small());
+                        ui.label(RichText::new("В голосе").color(GREEN).family(bf()).small());
                         ui.label(RichText::new(title).small().color(th().muted));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2327,9 +2487,14 @@ impl App {
         }
         // bottom navigation
         egui::TopBottomPanel::bottom("m_nav")
-            .exact_height(64.0)
-            .frame(egui::Frame::default().fill(th().dark))
+            .exact_height(84.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::default().fill(th().main).inner_margin(egui::Margin { left: 12, right: 12, top: 4, bottom: 14 }))
             .show(ctx, |ui| {
+                let bar = ui.max_rect();
+                let sh = egui::Shadow { offset: [0, 6], blur: 22, spread: 0, color: Color32::from_black_alpha(90) };
+                ui.painter().add(sh.as_shape(bar, egui::CornerRadius::same(26)));
+                ui.painter().rect_filled(bar, 26.0, th().side);
                 let w = ui.available_width() / 4.0;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -2340,7 +2505,7 @@ impl App {
                         (Tab::Me, "⚙", "Профиль", 0),
                     ];
                     for (t, icon, label, n) in tabs {
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 64.0), Sense::click());
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 66.0), Sense::click());
                         let sel = ui.ctx().animate_bool_with_time(egui::Id::new(label).with("tab"), self.tab == t, 0.18);
                         let col = mix(th().muted, th().accent, sel);
                         let p = ui.painter();
@@ -2506,12 +2671,12 @@ impl App {
                     ui.painter().circle_filled(ac, 46.0, th().side);
                     paint_avatar(ui.painter(), ac, 40.0, uid, &name, Some(self.online.contains(&uid)), 0.0, th().side);
                     ui.add_space(46.0);
-                    ui.label(RichText::new(&name).size(22.0).strong().color(th().text));
+                    ui.label(RichText::new(&name).size(22.0).family(bf()).color(th().text));
                     ui.label(RichText::new(if self.online.contains(&uid) { "В сети" } else { "Не в сети" }).small().color(th().muted));
                     ui.add_space(8.0);
                     egui::Frame::default().fill(th().dark).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
                         ui.set_width(w - 20.0);
-                        ui.label(RichText::new("ОБО МНЕ").small().strong().color(th().muted));
+                        ui.label(RichText::new("ОБО МНЕ").small().family(bf()).color(th().muted));
                         ui.label(RichText::new(if bio.is_empty() { "Пока ничего не написал." } else { bio.as_str() }).color(th().msg));
                     });
                     ui.add_space(10.0);
@@ -2739,7 +2904,7 @@ impl App {
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 self.pick(Pick::Avatar);
             }
-            ui.label(RichText::new(&me).size(22.0).strong().color(th().text));
+            ui.label(RichText::new(&me).size(22.0).family(bf()).color(th().text));
             ui.horizontal(|ui| {
                 let w = ui.available_width();
                 ui.add_space((w - 250.0).max(0.0) / 2.0);
@@ -2752,7 +2917,7 @@ impl App {
             });
         });
         ui.add_space(10.0);
-        ui.label(RichText::new("ОПИСАНИЕ").small().strong().color(th().muted));
+        ui.label(RichText::new("ОПИСАНИЕ").small().family(bf()).color(th().muted));
         let mut bio = self.bio_edit.clone().unwrap_or_default();
         let w = ui.available_width();
         let enter = self.ime.field(ui, "bio", &mut bio, "Расскажи о себе (до 190 символов)", false, w, &fstyle());
@@ -2802,7 +2967,7 @@ impl App {
                     p.text(c + Vec2::new(0.0, 130.0), egui::Align2::CENTER_CENTER, format!("Входящий звонок{dots}"), egui::FontId::proportional(16.0), GREEN.gamma_multiply(appear));
                     // buttons
                     let by = c.y + 220.0;
-                    let mut round = |ui: &mut egui::Ui, center: Pos2, fill: Color32, label: &str, rot: bool| -> bool {
+                    let round = |ui: &mut egui::Ui, center: Pos2, fill: Color32, label: &str, rot: bool| -> bool {
                         let r = Rect::from_center_size(center, Vec2::splat(76.0));
                         let resp = ui.interact(r, ui.id().with(label), Sense::click());
                         let hv = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
@@ -2861,7 +3026,7 @@ impl App {
                                 p.circle_stroke(r.center(), 36.0 + ph * 18.0, egui::Stroke::new(2.0_f32, th().accent.gamma_multiply(1.0 - ph)));
                             }
                             paint_avatar(p, r.center(), 34.0, d.user.id, &d.user.username, None, 0.0, th().dark);
-                            ui.label(RichText::new(&d.user.username).size(18.0).strong().color(th().text));
+                            ui.label(RichText::new(&d.user.username).size(18.0).family(bf()).color(th().text));
                             let dots = ".".repeat(1 + (t * 2.0) as usize % 3);
                             ui.label(RichText::new(format!("Вызов{dots}")).color(th().muted));
                             ui.add_space(8.0);
@@ -2930,7 +3095,7 @@ impl App {
         let mut theme_changed = false;
         let sh = self.audio.shared.clone();
         let full_w = ui.available_width();
-        ui.label(RichText::new("ТЕМА").small().strong().color(th().muted));
+        ui.label(RichText::new("ТЕМА").small().family(bf()).color(th().muted));
         ui.horizontal_wrapped(|ui| {
             for (name, t) in THEMES.iter() {
                 let cur = if self.cfg.theme.is_empty() { THEMES[0].0 } else { self.cfg.theme.as_str() };
@@ -3006,7 +3171,7 @@ impl App {
             });
         }
         ui.add_space(10.0);
-        ui.label(RichText::new("ФОН ЧАТА").small().strong().color(th().muted));
+        ui.label(RichText::new("ФОН ЧАТА").small().family(bf()).color(th().muted));
         ui.horizontal_wrapped(|ui| {
             for (key, label) in [("", "Обычный"), ("gradient", "Градиент"), ("wallpaper", "Обои")] {
                 let sel = self.cfg.bg == key;
@@ -3053,7 +3218,7 @@ impl App {
         }
         ui.add_space(12.0);
         let combo_w = full_w.min(360.0);
-        ui.label(RichText::new("МИКРОФОН").small().strong().color(th().muted));
+        ui.label(RichText::new("МИКРОФОН").small().family(bf()).color(th().muted));
         let cur_in = self.cfg.input.clone().unwrap_or_else(|| "По умолчанию".into());
         egui::ComboBox::from_id_salt("in").selected_text(cur_in).width(combo_w).show_ui(ui, |ui| {
             restart |= ui.selectable_value(&mut self.cfg.input, None, "По умолчанию").changed();
@@ -3062,7 +3227,7 @@ impl App {
             }
         });
         ui.add_space(6.0);
-        ui.label(RichText::new("НАУШНИКИ / КОЛОНКИ").small().strong().color(th().muted));
+        ui.label(RichText::new("НАУШНИКИ / КОЛОНКИ").small().family(bf()).color(th().muted));
         let cur_out = self.cfg.output.clone().unwrap_or_else(|| "По умолчанию".into());
         egui::ComboBox::from_id_salt("out").selected_text(cur_out).width(combo_w).show_ui(ui, |ui| {
             restart |= ui.selectable_value(&mut self.cfg.output, None, "По умолчанию").changed();
@@ -3071,7 +3236,7 @@ impl App {
             }
         });
         ui.add_space(12.0);
-        ui.label(RichText::new("ЧУВСТВИТЕЛЬНОСТЬ МИКРОФОНА").small().strong().color(th().muted));
+        ui.label(RichText::new("ЧУВСТВИТЕЛЬНОСТЬ МИКРОФОНА").small().family(bf()).color(th().muted));
         let mut vad = self.cfg.vad.unwrap_or(0.015);
         let level = sh.mic_level();
         let (rect, _) = ui.allocate_exact_size(Vec2::new(combo_w, 10.0), Sense::hover());
@@ -3100,7 +3265,7 @@ impl App {
             ui.label(RichText::new("Говори — должен слышать себя. Зелёная полоска = голос передаётся.").small().color(th().muted));
         }
         ui.add_space(12.0);
-        ui.label(RichText::new("ГРОМКОСТЬ").small().strong().color(th().muted));
+        ui.label(RichText::new("ГРОМКОСТЬ").small().family(bf()).color(th().muted));
         let mut vol = self.cfg.volume.unwrap_or(1.0);
         if ui.add(egui::Slider::new(&mut vol, 0.0..=2.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).changed() {
             sh.set_volume(vol);
@@ -3132,6 +3297,32 @@ fn fstyle() -> crate::ime::FieldStyle {
     crate::ime::FieldStyle { bg: t.input, text: t.text, hint: t.muted, accent: t.accent }
 }
 
+fn short_time(ts: i64) -> String {
+    use chrono::{Local, TimeZone};
+    Local.timestamp_opt(ts, 0).single().map(|t| t.format("%H:%M").to_string()).unwrap_or_default()
+}
+
+/// Semi-bold font family (Inter SemiBold).
+fn bf() -> egui::FontFamily {
+    egui::FontFamily::Name("b".into())
+}
+
+fn bold(size: f32) -> egui::FontId {
+    egui::FontId::new(size, bf())
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let mut f = egui::FontDefinitions::default();
+    f.font_data.insert("inter".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/Inter-Regular.ttf"))));
+    f.font_data.insert("inter_b".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/Inter-SemiBold.ttf"))));
+    let prop = f.families.entry(egui::FontFamily::Proportional).or_default();
+    prop.insert(0, "inter".into());
+    let mut b = vec!["inter_b".to_string()];
+    b.extend(prop.iter().skip(1).cloned()); // emoji & symbol fallbacks
+    f.families.insert(bf(), b);
+    ctx.set_fonts(f);
+}
+
 fn fmt_time(ts: i64) -> String {
     use chrono::{Local, TimeZone};
     match Local.timestamp_opt(ts, 0).single() {
@@ -3149,31 +3340,51 @@ fn fmt_time(ts: i64) -> String {
 fn style(ctx: &egui::Context) {
     let t = th();
     let mut v = if t.light { egui::Visuals::light() } else { egui::Visuals::dark() };
+    let soft = egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(if t.light { 40 } else { 110 }) };
     v.override_text_color = Some(t.msg);
+    v.panel_fill = t.dark; // window background behind the floating cards
+    v.window_fill = t.side;
+    v.window_stroke = egui::Stroke::NONE;
+    v.window_corner_radius = egui::CornerRadius::same(20);
+    v.window_shadow = soft;
+    v.popup_shadow = egui::Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(90) };
+    v.menu_corner_radius = egui::CornerRadius::same(14);
+    v.extreme_bg_color = t.input;
+    v.faint_bg_color = t.hover;
+    v.selection.bg_fill = t.accent.gamma_multiply(0.6);
+    v.selection.stroke = egui::Stroke::new(1.0_f32, t.accent);
+    v.hyperlink_color = Color32::from_rgb(0, 168, 252);
+    let r = egui::CornerRadius::same(12);
+    for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+        w.corner_radius = r;
+        w.bg_stroke = egui::Stroke::NONE;
+    }
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, t.hover.gamma_multiply(0.6));
     v.widgets.inactive.weak_bg_fill = t.input;
     v.widgets.inactive.bg_fill = t.input;
     v.widgets.hovered.weak_bg_fill = t.selected;
+    v.widgets.hovered.bg_fill = t.selected;
     v.widgets.active.weak_bg_fill = t.selected;
-    v.panel_fill = t.main;
-    v.window_fill = t.side;
-    v.window_stroke = egui::Stroke::new(1.0_f32, t.hover);
-    v.window_corner_radius = egui::CornerRadius::same(12);
-    v.extreme_bg_color = t.input;
-    v.selection.bg_fill = t.accent;
-    v.hyperlink_color = Color32::from_rgb(0, 168, 252);
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, t.hover);
+    v.widgets.active.bg_fill = t.accent;
+    v.widgets.hovered.expansion = 1.0;
+    v.slider_trailing_fill = true;
+    v.handle_shape = egui::style::HandleShape::Circle;
     ctx.set_visuals(v);
-    let body = if mobile() { 17.0 } else { 15.0 };
+    let body = if mobile() { 16.5 } else { 14.5 };
     ctx.style_mut(|s| {
-        s.spacing.item_spacing = Vec2::new(6.0, if mobile() { 6.0 } else { 4.0 });
-        s.spacing.button_padding = if mobile() { Vec2::new(12.0, 8.0) } else { Vec2::new(8.0, 4.0) };
-        s.spacing.interact_size.y = if mobile() { 40.0 } else { 22.0 };
-        s.spacing.window_margin = egui::Margin::same(16);
-        s.animation_time = 0.15;
+        s.spacing.item_spacing = Vec2::new(8.0, if mobile() { 7.0 } else { 5.0 });
+        s.spacing.button_padding = if mobile() { Vec2::new(14.0, 9.0) } else { Vec2::new(12.0, 6.0) };
+        s.spacing.interact_size.y = if mobile() { 42.0 } else { 26.0 };
+        s.spacing.window_margin = egui::Margin::same(18);
+        s.spacing.menu_margin = egui::Margin::same(8);
+        s.spacing.scroll = egui::style::ScrollStyle::floating();
+        s.spacing.scroll.bar_width = 6.0;
+        s.spacing.slider_rail_height = 6.0;
+        s.animation_time = 0.18;
         s.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(body));
         s.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(body));
-        s.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(if mobile() { 13.0 } else { 11.5 }));
-        s.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(body + 5.0));
+        s.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(if mobile() { 12.5 } else { 11.5 }));
+        s.text_styles.insert(egui::TextStyle::Heading, bold(body + 6.0));
     });
 }
 
@@ -3219,6 +3430,13 @@ impl eframe::App for App {
                 } else {
                     self.desktop_ui(ctx);
                     self.settings_window(ctx);
+                }
+                // dim everything behind open windows
+                let open = !matches!(self.modal, Modal::None) || self.settings_open || self.gif_open;
+                let dim = ctx.animate_bool_with_time(egui::Id::new("modal_dim"), open, 0.2);
+                if dim > 0.0 {
+                    let layer = egui::LayerId::new(egui::Order::Background, egui::Id::new("zz_dim"));
+                    ctx.layer_painter(layer).rect_filled(ctx.screen_rect(), 0.0, Color32::from_black_alpha((120.0 * dim) as u8));
                 }
                 self.gif_window(ctx);
                 self.modals(ctx);
