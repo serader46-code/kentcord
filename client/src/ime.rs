@@ -17,6 +17,8 @@ pub struct FieldStyle {
 pub struct Ime {
     #[allow(dead_code)]
     active: Option<String>,
+    #[allow(dead_code)]
+    last_change: Option<std::time::Instant>,
 }
 
 #[cfg(target_os = "android")]
@@ -57,10 +59,14 @@ impl Ime {
                 let s = app.text_input_state();
                 if s.text != *value {
                     *value = s.text;
+                    self.last_change = Some(std::time::Instant::now());
                 }
             }
-            // GameTextInput doesn't wake egui, so poll while the keyboard is up.
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+            // GameTextInput doesn't wake egui, so poll while typing; go quiet after 15 s without changes.
+            let now = std::time::Instant::now();
+            if self.last_change.is_none_or(|t| now.duration_since(t).as_secs() < 15) {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(110));
+            }
         }
         let h = 44.0;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
@@ -89,6 +95,7 @@ impl Ime {
         }
         if resp.clicked() {
             self.active = Some(id.to_string());
+            self.last_change = Some(std::time::Instant::now());
             if let Some(app) = app {
                 let n = value.encode_utf16().count();
                 app.set_text_input_state(TextInputState {

@@ -440,6 +440,21 @@ fn text_bubble(
     rect
 }
 
+/// Loading spinner that redraws at ~25 fps instead of every frame.
+fn spin(ui: &mut egui::Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let t = ui.input(|i| i.time) as f32;
+    let c = rect.center();
+    let r = size * 0.4;
+    let start = t * 5.0;
+    let pts: Vec<Pos2> = (0..=20).map(|i| {
+        let a = start + i as f32 / 20.0 * 4.2;
+        c + Vec2::new(a.cos(), a.sin()) * r
+    }).collect();
+    ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(2.5_f32, th().accent)));
+    ui.ctx().request_repaint_after(Duration::from_millis(40));
+}
+
 /// Small flat text/icon button.
 fn ibutton(ui: &mut egui::Ui, text: &str, color: Color32, size: f32) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(size), color);
@@ -618,6 +633,11 @@ pub struct App {
     wp_target: f32,
     wp_previews: HashMap<usize, egui::TextureHandle>,
     bubble_tex: Option<(Color32, egui::TextureHandle)>,
+    msg_h: HashMap<(i64, i32), f32>,
+    /// window focused and not minimized: animations allowed
+    active: bool,
+    last_frame: Instant,
+    fps: (u32, f32, Instant),
 
     ftab: FTab,
     fsearch: String,
@@ -711,6 +731,10 @@ impl App {
             wp_target: 0.0,
             wp_previews: HashMap::new(),
             bubble_tex: None,
+            msg_h: HashMap::new(),
+            active: true,
+            last_frame: Instant::now(),
+            fps: (0, 0.0, Instant::now()),
             cfg,
         };
         if start {
@@ -1386,8 +1410,8 @@ impl App {
             // soft colored blobs behind the card
             let r = ui.max_rect();
             let tt = self.started.elapsed().as_secs_f32();
-            if tt < 30.0 {
-                ctx.request_repaint_after(Duration::from_millis(33));
+            if tt < 20.0 && self.active {
+                ctx.request_repaint_after(Duration::from_millis(40));
             }
             let p = ui.painter();
             for (i, col) in [th().accent, c(235, 69, 158), c(0, 168, 252)].iter().enumerate() {
@@ -1468,7 +1492,7 @@ impl App {
                             if self.busy {
                                 ui.add_space(6.0);
                                 ui.horizontal(|ui| {
-                                    ui.spinner();
+                                    spin(ui, 18.0);
                                     ui.label(RichText::new("Если сервер спал — просыпается до минуты").small().color(th().muted));
                                 });
                             }
@@ -1511,7 +1535,7 @@ impl App {
                 Some(ch) => self.chat_ui(ctx, ch),
                 None => {
                     egui::CentralPanel::default().frame(egui::Frame::default().fill(th().main)).show(ctx, |ui| {
-                        ui.centered_and_justified(|ui| ui.spinner());
+                        ui.centered_and_justified(|ui| spin(ui, 24.0));
                     });
                 }
             },
@@ -1655,7 +1679,9 @@ impl App {
             if in_call {
                 let pulse = 0.6 + 0.4 * (t * 4.0).sin();
                 p.text(Pos2::new(right, rect.center().y), egui::Align2::RIGHT_CENTER, "📞", egui::FontId::proportional(16.0), GREEN.gamma_multiply(pulse));
-                ui.ctx().request_repaint_after(Duration::from_millis(60));
+                if self.active {
+                    ui.ctx().request_repaint_after(Duration::from_millis(80));
+                }
             }
             if resp.clicked() {
                 self.open_dm_channel(d.channel_id);
@@ -1665,7 +1691,7 @@ impl App {
 
     fn server_sidebar(&mut self, ui: &mut egui::Ui, s: i64) {
         let Some(d) = self.servers.get(&s).cloned() else {
-            ui.centered_and_justified(|ui| ui.spinner());
+            ui.centered_and_justified(|ui| spin(ui, 24.0));
             return;
         };
         egui::Frame::default().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
@@ -1754,8 +1780,8 @@ impl App {
                 }
             }
         }
-        if any_speaking {
-            ui.ctx().request_repaint_after(Duration::from_millis(40));
+        if any_speaking && self.active {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
     }
 
@@ -1880,7 +1906,7 @@ impl App {
 
     fn friends_body(&mut self, ui: &mut egui::Ui) {
         let Some(h) = self.home.clone() else {
-            ui.centered_and_justified(|ui| ui.spinner());
+            ui.centered_and_justified(|ui| spin(ui, 24.0));
             return;
         };
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.ftab {
@@ -2032,6 +2058,7 @@ impl App {
         let now_ms = self.started.elapsed().as_millis() as u64;
         let a = self.anim_in(ctx);
         let mut animating = false;
+        let mut gif_anim = false;
         if !self.messages.contains_key(&ch) && !self.loading.contains(&ch) && self.ws_ok {
             self.loading.insert(ch);
             let _ = self.net.send(Cmd::LoadMessages { channel_id: ch, before: None });
@@ -2117,7 +2144,7 @@ impl App {
             .show_inside(ui, |ui| {
                 if self.uploading > 0 {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        spin(ui, 18.0);
                         ui.label(RichText::new("Загружаю файл…").small().color(th().muted));
                     });
                 }
@@ -2201,7 +2228,7 @@ impl App {
                     }
                     let Some(msgs) = msgs else {
                         ui.add_space(40.0);
-                        ui.vertical_centered(|ui| ui.spinner());
+                        ui.vertical_centered(|ui| spin(ui, 24.0));
                         return;
                     };
                     if msgs.is_empty() {
@@ -2224,8 +2251,19 @@ impl App {
                     let pad = if mobile() { 8.0 } else { 18.0 };
                     let av = if mobile() { 34.0 } else { 38.0 };
                     let bubble_max = (ui.available_width() * if mobile() { 0.8 } else { 0.66 }).max(200.0);
+                    let clip = ui.clip_rect().expand(300.0);
+                    let wkey = ui.available_width().round() as i32;
                     for (idx, m) in msgs.iter().enumerate() {
                         let grouped = prev.is_some_and(|p| p.user_id == m.user_id && m.ts - p.ts < 300);
+                        // off-screen: reserve the remembered height instead of laying the message out
+                        let y0 = ui.cursor().top();
+                        if let Some(&h) = self.msg_h.get(&(m.id, wkey)) {
+                            if (y0 + h < clip.top() || y0 > clip.bottom()) && !self.arrived.contains_key(&m.id) {
+                                ui.add_space(h);
+                                prev = Some(m);
+                                continue;
+                            }
+                        }
                         let last_in_group = msgs.get(idx + 1).is_none_or(|n| n.user_id != m.user_id || n.ts - m.ts >= 300);
                         let mine = m.user_id == me_id;
                         let appear = self.arrived.get(&m.id).map(|t| ease(t.elapsed().as_secs_f32() / 0.28)).unwrap_or(1.0);
@@ -2290,7 +2328,7 @@ impl App {
                                                 let key = format!("gif:{}", m.content);
                                                 match self.images.get(&key, &m.content, false, FetchMode::Gif, &self.net, now_ms) {
                                                     Some((tex, size, anim)) => {
-                                                        animating |= anim && ui.is_rect_visible(ui.cursor());
+                                                        gif_anim |= anim;
                                                         let s = if size.x > max_w { size * (max_w / size.x) } else { size };
                                                         ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(tex, s)).corner_radius(14.0));
                                                     }
@@ -2298,7 +2336,7 @@ impl App {
                                                         ui.label(RichText::new("[гифка не загрузилась]").color(th().muted));
                                                     }
                                                     None => {
-                                                        ui.add_sized([200.0f32.min(max_w), 120.0], egui::Spinner::new());
+                                                        ui.allocate_ui(egui::vec2(200.0f32.min(max_w), 120.0), |ui| ui.centered_and_justified(|ui| spin(ui, 22.0)));
                                                     }
                                                 }
                                             }
@@ -2356,7 +2394,7 @@ impl App {
                                                             ui.label(RichText::new("[фото не загрузилось]").color(th().muted));
                                                         }
                                                         None => {
-                                                            ui.add_sized([260.0f32.min(max_w), 150.0], egui::Spinner::new());
+                                                            ui.allocate_ui(egui::vec2(260.0f32.min(max_w), 150.0), |ui| ui.centered_and_justified(|ui| spin(ui, 22.0)));
                                                         }
                                                     }
                                                 }
@@ -2387,6 +2425,11 @@ impl App {
                             });
                         });
                         ui.add_space(3.0);
+                        let h = ui.cursor().top() - y0;
+                        if self.msg_h.len() > 4000 {
+                            self.msg_h.clear();
+                        }
+                        self.msg_h.insert((m.id, wkey), h);
                         prev = Some(m);
                     }
                     ui.add_space(8.0);
@@ -2409,7 +2452,9 @@ impl App {
             }
         }
         if animating {
-            ctx.request_repaint_after(Duration::from_millis(16));
+            ctx.request_repaint_after(Duration::from_millis(16)); // short message pop-in
+        } else if gif_anim && self.active {
+            ctx.request_repaint_after(Duration::from_millis(70)); // visible GIFs play at ~14 fps
         }
     }
 
@@ -2458,7 +2503,7 @@ impl App {
                                     }
                                 }
                                 None => {
-                                    ui.add_sized([100.0, 80.0], egui::Spinner::new());
+                                    ui.allocate_ui(egui::vec2(100.0, 80.0), |ui| ui.centered_and_justified(|ui| spin(ui, 22.0)));
                                 }
                             }
                         }
@@ -2708,7 +2753,7 @@ impl App {
             ui.multiply_opacity(a);
             ui.add_space((1.0 - a) * 14.0);
             let Some(d) = self.servers.get(&s).cloned() else {
-                ui.centered_and_justified(|ui| ui.spinner());
+                ui.centered_and_justified(|ui| spin(ui, 24.0));
                 return;
             };
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -3527,6 +3572,21 @@ fn style(ctx: &egui::Context) {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Cap at ~70 fps even if the GPU driver ignores vsync (otherwise animations can spin the CPU).
+        if !mobile() {
+            let el = self.last_frame.elapsed();
+            if el < Duration::from_millis(14) {
+                std::thread::sleep(Duration::from_millis(14) - el);
+            }
+        }
+        self.last_frame = Instant::now();
+        let (focused, minimized) = ctx.input(|i| (i.focused, i.viewport().minimized.unwrap_or(false)));
+        self.active = (focused || mobile()) && !minimized;
+        if minimized {
+            // nothing to draw: just keep network events flowing
+            self.handle_events(ctx);
+            return;
+        }
         self.handle_events(ctx);
         self.poll_picks();
         if (self.wp_target - self.wp_phase).abs() > 0.0005 {
@@ -3587,6 +3647,18 @@ impl eframe::App for App {
         }
         self.toast_ui(ctx);
         self.sync_avatars();
+        // KENTCORD_FPS=1: print frames per second and our own CPU time per frame
+        if std::env::var_os("KENTCORD_FPS").is_some() {
+            let (n, t, since) = &mut self.fps;
+            *n += 1;
+            *t += self.last_frame.elapsed().as_secs_f32();
+            if since.elapsed().as_secs_f32() >= 2.0 {
+                eprintln!("fps {:.1}  ui {:.2} ms/frame", *n as f32 / since.elapsed().as_secs_f32(), *t * 1000.0 / *n as f32);
+                *n = 0;
+                *t = 0.0;
+                *since = Instant::now();
+            }
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
