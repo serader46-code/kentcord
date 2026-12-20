@@ -1,4 +1,4 @@
-//! Kentcord server: auth, channels, messages, screenshots, GIF search, voice relay.
+//! Kentcord server: accounts, friends, DMs, private servers (≤10 members), voice relay.
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
@@ -11,13 +11,13 @@ use axum::{
     },
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use futures_util::{SinkExt, StreamExt};
 use rand::{distributions::Alphanumeric, Rng};
-use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{json, Value};
 use sqlx::{postgres::PgPoolOptions, PgPool, Row};
 use std::{
     collections::{HashMap, HashSet},
@@ -26,6 +26,7 @@ use std::{
 use tokio::sync::{mpsc, RwLock};
 
 const MAX_UPLOAD: usize = 5 * 1024 * 1024;
+const MAX_SERVER_MEMBERS: i64 = 10;
 
 #[derive(Clone)]
 struct AppState {
@@ -36,10 +37,9 @@ struct AppState {
     http: reqwest::Client,
 }
 
-/// Live connections. One user may have several connections (e.g. two PCs).
 #[derive(Default)]
 struct Hub {
-    conns: HashMap<u64, Conn>, // conn_id -> conn
+    conns: HashMap<u64, Conn>,
     next_id: u64,
 }
 
@@ -47,7 +47,7 @@ struct Conn {
     user_id: i64,
     username: String,
     tx: mpsc::Sender<Message>,
-    voice: Option<i64>, // voice channel id
+    voice: Option<i64>,
 }
 
 impl Hub {
@@ -56,7 +56,14 @@ impl Hub {
             let _ = c.tx.try_send(Message::Text(msg.to_owned().into()));
         }
     }
-    fn online(&self) -> Vec<serde_json::Value> {
+    fn send_to(&self, users: &[i64], msg: &str) {
+        for c in self.conns.values() {
+            if users.contains(&c.user_id) {
+                let _ = c.tx.try_send(Message::Text(msg.to_owned().into()));
+            }
+        }
+    }
+    fn online(&self) -> Vec<Value> {
         let mut seen = HashSet::new();
         self.conns
             .values()
@@ -64,11 +71,11 @@ impl Hub {
             .map(|c| json!({"id": c.user_id, "username": c.username}))
             .collect()
     }
-    fn voice_map(&self) -> HashMap<i64, Vec<i64>> {
-        let mut m: HashMap<i64, Vec<i64>> = HashMap::new();
+    fn voice_map(&self) -> HashMap<String, Vec<i64>> {
+        let mut m: HashMap<String, Vec<i64>> = HashMap::new();
         for c in self.conns.values() {
             if let Some(ch) = c.voice {
-                let v = m.entry(ch).or_default();
+                let v = m.entry(ch.to_string()).or_default();
                 if !v.contains(&c.user_id) {
                     v.push(c.user_id);
                 }
@@ -97,7 +104,11 @@ impl From<sqlx::Error> for ApiErr {
 fn bad(msg: &str) -> ApiErr {
     ApiErr(StatusCode::BAD_REQUEST, msg.into())
 }
+fn forbidden(msg: &str) -> ApiErr {
+    ApiErr(StatusCode::FORBIDDEN, msg.into())
+}
 type R<T> = Result<T, ApiErr>;
+type J = R<Json<Value>>;
 
 // ---------- main ----------
 #[tokio::main]
@@ -126,7 +137,17 @@ async fn main() {
         .route("/health", get(|| async { "ok" }))
         .route("/api/register", post(register))
         .route("/api/login", post(login))
-        .route("/api/channels", get(list_channels).post(create_channel))
+        .route("/api/state", get(get_state))
+        .route("/api/users/search", get(search_users))
+        .route("/api/friends/request", post(friend_request))
+        .route("/api/friends/accept", post(friend_accept))
+        .route("/api/friends/remove", post(friend_remove))
+        .route("/api/dms", post(open_dm))
+        .route("/api/servers", post(create_server))
+        .route("/api/servers/{id}", get(get_server).delete(delete_server))
+        .route("/api/servers/{id}/members", post(add_member))
+        .route("/api/servers/{id}/members/{uid}", delete(remove_member))
+        .route("/api/servers/{id}/channels", post(create_channel))
         .route("/api/channels/{id}/messages", get(list_messages))
         .route(
             "/api/attachments",
@@ -138,9 +159,7 @@ async fn main() {
         .with_state(state);
 
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
-    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
-        .await
-        .unwrap();
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await.unwrap();
     println!("kentcord server on :{port}");
     axum::serve(listener, app).await.unwrap();
 }
@@ -152,15 +171,41 @@ async fn migrate(db: &PgPool) {
             username TEXT UNIQUE NOT NULL,
             pass_hash TEXT NOT NULL,
             created_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+        "CREATE UNIQUE INDEX IF NOT EXISTS users_lower_name_idx ON users(lower(username))",
         "CREATE TABLE IF NOT EXISTS sessions (
             token TEXT PRIMARY KEY,
             user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             created_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+        "CREATE TABLE IF NOT EXISTS servers (
+            id BIGSERIAL PRIMARY KEY,
+            name TEXT NOT NULL,
+            owner_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+        "CREATE TABLE IF NOT EXISTS server_members (
+            server_id BIGINT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+            user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            joined_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            PRIMARY KEY (server_id, user_id))",
+        "CREATE INDEX IF NOT EXISTS server_members_user_idx ON server_members(user_id)",
         "CREATE TABLE IF NOT EXISTS channels (
             id BIGSERIAL PRIMARY KEY,
             name TEXT NOT NULL,
-            kind TEXT NOT NULL CHECK (kind IN ('text','voice')),
+            kind TEXT NOT NULL,
             created_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+        "ALTER TABLE channels ADD COLUMN IF NOT EXISTS server_id BIGINT REFERENCES servers(id) ON DELETE CASCADE",
+        "ALTER TABLE channels DROP CONSTRAINT IF EXISTS channels_kind_check",
+        "ALTER TABLE channels ADD CONSTRAINT channels_kind_check CHECK (kind IN ('text','voice','dm'))",
+        "CREATE TABLE IF NOT EXISTS dm_members (
+            channel_id BIGINT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+            user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            PRIMARY KEY (channel_id, user_id))",
+        "CREATE INDEX IF NOT EXISTS dm_members_user_idx ON dm_members(user_id)",
+        "CREATE TABLE IF NOT EXISTS friendships (
+            requester BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            addressee BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            PRIMARY KEY (requester, addressee))",
         "CREATE TABLE IF NOT EXISTS attachments (
             id BIGSERIAL PRIMARY KEY,
             user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -175,96 +220,21 @@ async fn migrate(db: &PgPool) {
             content TEXT NOT NULL DEFAULT '',
             attachment_id BIGINT REFERENCES attachments(id) ON DELETE SET NULL,
             created_at TIMESTAMPTZ NOT NULL DEFAULT now())",
-        "CREATE UNIQUE INDEX IF NOT EXISTS users_lower_name_idx ON users(lower(username))",
         "CREATE INDEX IF NOT EXISTS messages_channel_idx ON messages(channel_id, id DESC)",
+        // the old shared "everyone" server is gone
+        "DELETE FROM channels WHERE server_id IS NULL AND kind <> 'dm'",
+        "CREATE OR REPLACE FUNCTION can_access(ch BIGINT, uid BIGINT) RETURNS BOOLEAN AS $$
+            SELECT EXISTS (SELECT 1 FROM channels c WHERE c.id = ch AND (
+                (c.server_id IS NOT NULL AND EXISTS (SELECT 1 FROM server_members m WHERE m.server_id = c.server_id AND m.user_id = uid))
+                OR (c.kind = 'dm' AND EXISTS (SELECT 1 FROM dm_members d WHERE d.channel_id = c.id AND d.user_id = uid))))
+         $$ LANGUAGE sql STABLE",
     ];
     for s in stmts {
-        sqlx::query(s).execute(db).await.expect("миграция");
-    }
-    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM channels")
-        .fetch_one(db)
-        .await
-        .unwrap();
-    if n == 0 {
-        sqlx::query("INSERT INTO channels (name, kind) VALUES ('общий','text'), ('Войс','voice')")
-            .execute(db)
-            .await
-            .unwrap();
+        sqlx::query(s).execute(db).await.unwrap_or_else(|e| panic!("миграция: {e}\n{s}"));
     }
 }
 
-// ---------- auth ----------
-#[derive(Deserialize)]
-struct AuthReq {
-    username: String,
-    password: String,
-    #[serde(default)]
-    invite: String,
-}
-
-fn new_token() -> String {
-    rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(48)
-        .map(char::from)
-        .collect()
-}
-
-async fn make_session(db: &PgPool, user_id: i64, username: &str) -> R<Json<serde_json::Value>> {
-    let token = new_token();
-    sqlx::query("INSERT INTO sessions (token, user_id) VALUES ($1,$2)")
-        .bind(&token)
-        .bind(user_id)
-        .execute(db)
-        .await?;
-    Ok(Json(json!({"token": token, "user": {"id": user_id, "username": username}})))
-}
-
-async fn register(State(st): State<AppState>, Json(r): Json<AuthReq>) -> R<Json<serde_json::Value>> {
-    if let Some(inv) = &st.invite {
-        if &r.invite != inv {
-            return Err(ApiErr(StatusCode::FORBIDDEN, "неверный инвайт-код".into()));
-        }
-    }
-    let name = r.username.trim().to_string();
-    if name.chars().count() < 2 || name.chars().count() > 24 {
-        return Err(bad("ник: от 2 до 24 символов"));
-    }
-    if r.password.len() < 6 {
-        return Err(bad("пароль: минимум 6 символов"));
-    }
-    let salt = SaltString::generate(&mut rand::rngs::OsRng);
-    let hash = Argon2::default()
-        .hash_password(r.password.as_bytes(), &salt)
-        .map_err(|_| bad("ошибка хеширования"))?
-        .to_string();
-    let row = sqlx::query("INSERT INTO users (username, pass_hash) VALUES ($1,$2) ON CONFLICT DO NOTHING RETURNING id")
-        .bind(&name)
-        .bind(&hash)
-        .fetch_optional(&st.db)
-        .await?;
-    let Some(row) = row else {
-        return Err(ApiErr(StatusCode::CONFLICT, "ник уже занят".into()));
-    };
-    make_session(&st.db, row.get("id"), &name).await
-}
-
-async fn login(State(st): State<AppState>, Json(r): Json<AuthReq>) -> R<Json<serde_json::Value>> {
-    let row = sqlx::query("SELECT id, username, pass_hash FROM users WHERE lower(username)=lower($1)")
-        .bind(r.username.trim())
-        .fetch_optional(&st.db)
-        .await?;
-    let err = || ApiErr(StatusCode::UNAUTHORIZED, "неверный ник или пароль".into());
-    let row = row.ok_or_else(err)?;
-    let hash: String = row.get("pass_hash");
-    let parsed = PasswordHash::new(&hash).map_err(|_| err())?;
-    Argon2::default()
-        .verify_password(r.password.as_bytes(), &parsed)
-        .map_err(|_| err())?;
-    let name: String = row.get("username");
-    make_session(&st.db, row.get("id"), &name).await
-}
-
+// ---------- helpers ----------
 struct User {
     id: i64,
     username: String,
@@ -288,17 +258,461 @@ async fn auth(db: &PgPool, h: &HeaderMap) -> R<User> {
     user_by_token(db, t).await
 }
 
-// ---------- channels & messages ----------
-async fn list_channels(State(st): State<AppState>, h: HeaderMap) -> R<Json<serde_json::Value>> {
-    auth(&st.db, &h).await?;
-    let rows = sqlx::query("SELECT id, name, kind FROM channels ORDER BY kind DESC, id")
-        .fetch_all(&st.db)
+async fn can_access(db: &PgPool, uid: i64, channel: i64) -> R<bool> {
+    Ok(sqlx::query_scalar("SELECT can_access($1, $2)").bind(channel).bind(uid).fetch_one(db).await?)
+}
+
+async fn channel_members(db: &PgPool, channel: i64) -> Vec<i64> {
+    sqlx::query_scalar(
+        "SELECT user_id FROM server_members WHERE server_id = (SELECT server_id FROM channels WHERE id=$1)
+         UNION SELECT user_id FROM dm_members WHERE channel_id=$1",
+    )
+    .bind(channel)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default()
+}
+
+async fn server_member_ids(db: &PgPool, server: i64) -> Vec<i64> {
+    sqlx::query_scalar("SELECT user_id FROM server_members WHERE server_id=$1")
+        .bind(server)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default()
+}
+
+async fn is_member(db: &PgPool, server: i64, uid: i64) -> R<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM server_members WHERE server_id=$1 AND user_id=$2)")
+        .bind(server)
+        .bind(uid)
+        .fetch_one(db)
+        .await?)
+}
+
+async fn are_friends(db: &PgPool, a: i64, b: i64) -> R<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM friendships WHERE status='accepted'
+         AND ((requester=$1 AND addressee=$2) OR (requester=$2 AND addressee=$1)))",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_one(db)
+    .await?)
+}
+
+/// Tell clients to re-fetch /api/state (friends, servers, DMs changed).
+async fn refresh(st: &AppState, users: &[i64]) {
+    st.hub.read().await.send_to(users, r#"{"t":"refresh"}"#);
+}
+async fn server_changed(st: &AppState, users: &[i64], server: i64) {
+    st.hub.read().await.send_to(users, &json!({"t":"server_changed","server_id":server}).to_string());
+}
+
+// ---------- auth ----------
+#[derive(Deserialize)]
+struct AuthReq {
+    username: String,
+    password: String,
+    #[serde(default)]
+    invite: String,
+}
+
+fn new_token() -> String {
+    rand::thread_rng().sample_iter(&Alphanumeric).take(48).map(char::from).collect()
+}
+
+async fn make_session(db: &PgPool, user_id: i64, username: &str) -> J {
+    let token = new_token();
+    sqlx::query("INSERT INTO sessions (token, user_id) VALUES ($1,$2)")
+        .bind(&token)
+        .bind(user_id)
+        .execute(db)
         .await?;
-    let v: Vec<_> = rows
+    Ok(Json(json!({"token": token, "user": {"id": user_id, "username": username}})))
+}
+
+async fn register(State(st): State<AppState>, Json(r): Json<AuthReq>) -> J {
+    if let Some(inv) = &st.invite {
+        if &r.invite != inv {
+            return Err(forbidden("неверный инвайт-код"));
+        }
+    }
+    let name = r.username.trim().to_string();
+    let n = name.chars().count();
+    if !(2..=24).contains(&n) {
+        return Err(bad("ник: от 2 до 24 символов"));
+    }
+    if name.chars().any(|c| c.is_whitespace()) {
+        return Err(bad("ник без пробелов"));
+    }
+    if r.password.len() < 6 {
+        return Err(bad("пароль: минимум 6 символов"));
+    }
+    let salt = SaltString::generate(&mut rand::rngs::OsRng);
+    let hash = Argon2::default()
+        .hash_password(r.password.as_bytes(), &salt)
+        .map_err(|_| bad("ошибка хеширования"))?
+        .to_string();
+    let row = sqlx::query("INSERT INTO users (username, pass_hash) VALUES ($1,$2) ON CONFLICT DO NOTHING RETURNING id")
+        .bind(&name)
+        .bind(&hash)
+        .fetch_optional(&st.db)
+        .await?;
+    let Some(row) = row else {
+        return Err(ApiErr(StatusCode::CONFLICT, "ник уже занят".into()));
+    };
+    make_session(&st.db, row.get("id"), &name).await
+}
+
+async fn login(State(st): State<AppState>, Json(r): Json<AuthReq>) -> J {
+    let row = sqlx::query("SELECT id, username, pass_hash FROM users WHERE lower(username)=lower($1)")
+        .bind(r.username.trim())
+        .fetch_optional(&st.db)
+        .await?;
+    let err = || ApiErr(StatusCode::UNAUTHORIZED, "неверный ник или пароль".into());
+    let row = row.ok_or_else(err)?;
+    let hash: String = row.get("pass_hash");
+    let parsed = PasswordHash::new(&hash).map_err(|_| err())?;
+    Argon2::default().verify_password(r.password.as_bytes(), &parsed).map_err(|_| err())?;
+    let name: String = row.get("username");
+    make_session(&st.db, row.get("id"), &name).await
+}
+
+// ---------- state (home screen data) ----------
+async fn get_state(State(st): State<AppState>, h: HeaderMap) -> J {
+    let me = auth(&st.db, &h).await?;
+    let servers: Vec<Value> = sqlx::query(
+        "SELECT s.id, s.name, s.owner_id FROM servers s JOIN server_members m ON m.server_id=s.id
+         WHERE m.user_id=$1 ORDER BY m.joined_at",
+    )
+    .bind(me.id)
+    .fetch_all(&st.db)
+    .await?
+    .iter()
+    .map(|r| json!({"id": r.get::<i64,_>("id"), "name": r.get::<String,_>("name"), "owner_id": r.get::<i64,_>("owner_id")}))
+    .collect();
+
+    let rows = sqlx::query(
+        "SELECT u.id, u.username, f.status, f.requester FROM friendships f
+         JOIN users u ON u.id = CASE WHEN f.requester=$1 THEN f.addressee ELSE f.requester END
+         WHERE f.requester=$1 OR f.addressee=$1 ORDER BY lower(u.username)",
+    )
+    .bind(me.id)
+    .fetch_all(&st.db)
+    .await?;
+    let (mut friends, mut incoming, mut outgoing) = (vec![], vec![], vec![]);
+    for r in rows {
+        let u = json!({"id": r.get::<i64,_>("id"), "username": r.get::<String,_>("username")});
+        let status: String = r.get("status");
+        let requester: i64 = r.get("requester");
+        if status == "accepted" {
+            friends.push(u);
+        } else if requester == me.id {
+            outgoing.push(u);
+        } else {
+            incoming.push(u);
+        }
+    }
+
+    let dms: Vec<Value> = sqlx::query(
+        "SELECT c.id AS channel_id, u.id AS uid, u.username,
+                (SELECT max(id) FROM messages WHERE channel_id=c.id) AS last
+         FROM dm_members me JOIN channels c ON c.id=me.channel_id
+         JOIN dm_members o ON o.channel_id=c.id AND o.user_id<>$1
+         JOIN users u ON u.id=o.user_id
+         WHERE me.user_id=$1 ORDER BY last DESC NULLS LAST",
+    )
+    .bind(me.id)
+    .fetch_all(&st.db)
+    .await?
+    .iter()
+    .map(|r| {
+        json!({"channel_id": r.get::<i64,_>("channel_id"),
+               "user": {"id": r.get::<i64,_>("uid"), "username": r.get::<String,_>("username")},
+               "last": r.get::<Option<i64>,_>("last")})
+    })
+    .collect();
+
+    Ok(Json(json!({
+        "user": {"id": me.id, "username": me.username},
+        "servers": servers, "friends": friends, "incoming": incoming, "outgoing": outgoing, "dms": dms
+    })))
+}
+
+#[derive(Deserialize)]
+struct SearchQ {
+    q: String,
+}
+
+async fn search_users(State(st): State<AppState>, h: HeaderMap, Query(q): Query<SearchQ>) -> J {
+    let me = auth(&st.db, &h).await?;
+    let term: String = q.q.trim().chars().filter(|c| !matches!(c, '%' | '_' | '\\')).collect();
+    if term.is_empty() {
+        return Ok(Json(json!([])));
+    }
+    let rows = sqlx::query(
+        "SELECT id, username FROM users WHERE username ILIKE $1 || '%' AND id<>$2
+         ORDER BY length(username), lower(username) LIMIT 20",
+    )
+    .bind(&term)
+    .bind(me.id)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(Json(json!(rows
         .iter()
-        .map(|r| json!({"id": r.get::<i64,_>("id"), "name": r.get::<String,_>("name"), "kind": r.get::<String,_>("kind")}))
+        .map(|r| json!({"id": r.get::<i64,_>("id"), "username": r.get::<String,_>("username")}))
+        .collect::<Vec<_>>())))
+}
+
+// ---------- friends ----------
+#[derive(Deserialize)]
+struct FriendReq {
+    username: Option<String>,
+    user_id: Option<i64>,
+}
+
+async fn friend_request(State(st): State<AppState>, h: HeaderMap, Json(f): Json<FriendReq>) -> J {
+    let me = auth(&st.db, &h).await?;
+    let target: Option<(i64, String)> = if let Some(id) = f.user_id {
+        sqlx::query("SELECT id, username FROM users WHERE id=$1").bind(id).fetch_optional(&st.db).await?
+    } else {
+        let name = f.username.unwrap_or_default();
+        sqlx::query("SELECT id, username FROM users WHERE lower(username)=lower($1)")
+            .bind(name.trim())
+            .fetch_optional(&st.db)
+            .await?
+    }
+    .map(|r| (r.get("id"), r.get("username")));
+    let Some((tid, tname)) = target else {
+        return Err(ApiErr(StatusCode::NOT_FOUND, "такого ника нет".into()));
+    };
+    if tid == me.id {
+        return Err(bad("нельзя добавить себя"));
+    }
+    let existing = sqlx::query(
+        "SELECT requester, status FROM friendships WHERE (requester=$1 AND addressee=$2) OR (requester=$2 AND addressee=$1)",
+    )
+    .bind(me.id)
+    .bind(tid)
+    .fetch_optional(&st.db)
+    .await?;
+    if let Some(r) = existing {
+        let status: String = r.get("status");
+        let requester: i64 = r.get("requester");
+        if status == "accepted" {
+            return Err(bad("вы уже друзья"));
+        }
+        if requester == me.id {
+            return Err(bad("заявка уже отправлена"));
+        }
+        // they already asked us -> accept
+        sqlx::query("UPDATE friendships SET status='accepted' WHERE requester=$1 AND addressee=$2")
+            .bind(tid)
+            .bind(me.id)
+            .execute(&st.db)
+            .await?;
+        refresh(&st, &[me.id, tid]).await;
+        return Ok(Json(json!({"ok": true, "accepted": true, "username": tname})));
+    }
+    sqlx::query("INSERT INTO friendships (requester, addressee) VALUES ($1,$2)")
+        .bind(me.id)
+        .bind(tid)
+        .execute(&st.db)
+        .await?;
+    refresh(&st, &[me.id, tid]).await;
+    Ok(Json(json!({"ok": true, "accepted": false, "username": tname})))
+}
+
+#[derive(Deserialize)]
+struct UserIdReq {
+    user_id: i64,
+}
+
+async fn friend_accept(State(st): State<AppState>, h: HeaderMap, Json(f): Json<UserIdReq>) -> J {
+    let me = auth(&st.db, &h).await?;
+    let n = sqlx::query("UPDATE friendships SET status='accepted' WHERE requester=$1 AND addressee=$2 AND status='pending'")
+        .bind(f.user_id)
+        .bind(me.id)
+        .execute(&st.db)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(bad("заявка не найдена"));
+    }
+    refresh(&st, &[me.id, f.user_id]).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Decline an incoming request, cancel an outgoing one, or unfriend.
+async fn friend_remove(State(st): State<AppState>, h: HeaderMap, Json(f): Json<UserIdReq>) -> J {
+    let me = auth(&st.db, &h).await?;
+    sqlx::query("DELETE FROM friendships WHERE (requester=$1 AND addressee=$2) OR (requester=$2 AND addressee=$1)")
+        .bind(me.id)
+        .bind(f.user_id)
+        .execute(&st.db)
+        .await?;
+    refresh(&st, &[me.id, f.user_id]).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+// ---------- DMs ----------
+async fn open_dm(State(st): State<AppState>, h: HeaderMap, Json(f): Json<UserIdReq>) -> J {
+    let me = auth(&st.db, &h).await?;
+    if !are_friends(&st.db, me.id, f.user_id).await? {
+        return Err(forbidden("писать в ЛС можно только друзьям"));
+    }
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT c.id FROM channels c
+         JOIN dm_members a ON a.channel_id=c.id AND a.user_id=$1
+         JOIN dm_members b ON b.channel_id=c.id AND b.user_id=$2
+         WHERE c.kind='dm' LIMIT 1",
+    )
+    .bind(me.id)
+    .bind(f.user_id)
+    .fetch_optional(&st.db)
+    .await?;
+    if let Some(id) = existing {
+        return Ok(Json(json!({"channel_id": id})));
+    }
+    let mut tx = st.db.begin().await?;
+    let id: i64 = sqlx::query_scalar("INSERT INTO channels (name, kind) VALUES ('', 'dm') RETURNING id")
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO dm_members (channel_id, user_id) VALUES ($1,$2), ($1,$3)")
+        .bind(id)
+        .bind(me.id)
+        .bind(f.user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    refresh(&st, &[me.id, f.user_id]).await;
+    Ok(Json(json!({"channel_id": id})))
+}
+
+// ---------- servers ----------
+#[derive(Deserialize)]
+struct NameReq {
+    name: String,
+}
+
+async fn create_server(State(st): State<AppState>, h: HeaderMap, Json(r): Json<NameReq>) -> J {
+    let me = auth(&st.db, &h).await?;
+    let name = r.name.trim();
+    if name.is_empty() || name.chars().count() > 32 {
+        return Err(bad("название: от 1 до 32 символов"));
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM servers WHERE owner_id=$1").bind(me.id).fetch_one(&st.db).await?;
+    if count >= 20 {
+        return Err(bad("максимум 20 своих серверов"));
+    }
+    let mut tx = st.db.begin().await?;
+    let id: i64 = sqlx::query_scalar("INSERT INTO servers (name, owner_id) VALUES ($1,$2) RETURNING id")
+        .bind(name)
+        .bind(me.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO server_members (server_id, user_id) VALUES ($1,$2)")
+        .bind(id)
+        .bind(me.id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO channels (name, kind, server_id) VALUES ('общий','text',$1), ('Войс','voice',$1)")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    refresh(&st, &[me.id]).await;
+    Ok(Json(json!({"id": id, "name": name, "owner_id": me.id})))
+}
+
+async fn get_server(State(st): State<AppState>, h: HeaderMap, Path(id): Path<i64>) -> J {
+    let me = auth(&st.db, &h).await?;
+    if !is_member(&st.db, id, me.id).await? {
+        return Err(forbidden("ты не участник этого сервера"));
+    }
+    let s = sqlx::query("SELECT id, name, owner_id FROM servers WHERE id=$1").bind(id).fetch_one(&st.db).await?;
+    let channels: Vec<Value> = sqlx::query("SELECT id, name, kind FROM channels WHERE server_id=$1 ORDER BY kind DESC, id")
+        .bind(id)
+        .fetch_all(&st.db)
+        .await?
+        .iter()
+        .map(|r| json!({"id": r.get::<i64,_>("id"), "name": r.get::<String,_>("name"), "kind": r.get::<String,_>("kind"), "server_id": id}))
         .collect();
-    Ok(Json(json!(v)))
+    let members: Vec<Value> = sqlx::query(
+        "SELECT u.id, u.username FROM server_members m JOIN users u ON u.id=m.user_id WHERE m.server_id=$1 ORDER BY m.joined_at",
+    )
+    .bind(id)
+    .fetch_all(&st.db)
+    .await?
+    .iter()
+    .map(|r| json!({"id": r.get::<i64,_>("id"), "username": r.get::<String,_>("username")}))
+    .collect();
+    Ok(Json(json!({
+        "id": s.get::<i64,_>("id"), "name": s.get::<String,_>("name"), "owner_id": s.get::<i64,_>("owner_id"),
+        "channels": channels, "members": members, "max_members": MAX_SERVER_MEMBERS
+    })))
+}
+
+async fn delete_server(State(st): State<AppState>, h: HeaderMap, Path(id): Path<i64>) -> J {
+    let me = auth(&st.db, &h).await?;
+    let owner: Option<i64> = sqlx::query_scalar("SELECT owner_id FROM servers WHERE id=$1").bind(id).fetch_optional(&st.db).await?;
+    if owner != Some(me.id) {
+        return Err(forbidden("удалить сервер может только владелец"));
+    }
+    let members = server_member_ids(&st.db, id).await;
+    sqlx::query("DELETE FROM servers WHERE id=$1").bind(id).execute(&st.db).await?;
+    refresh(&st, &members).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn add_member(State(st): State<AppState>, h: HeaderMap, Path(id): Path<i64>, Json(f): Json<UserIdReq>) -> J {
+    let me = auth(&st.db, &h).await?;
+    if !is_member(&st.db, id, me.id).await? {
+        return Err(forbidden("ты не участник этого сервера"));
+    }
+    if !are_friends(&st.db, me.id, f.user_id).await? {
+        return Err(forbidden("пригласить можно только друга"));
+    }
+    if is_member(&st.db, id, f.user_id).await? {
+        return Err(bad("он уже на сервере"));
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM server_members WHERE server_id=$1").bind(id).fetch_one(&st.db).await?;
+    if count >= MAX_SERVER_MEMBERS {
+        return Err(bad("на сервере максимум 10 человек"));
+    }
+    sqlx::query("INSERT INTO server_members (server_id, user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+        .bind(id)
+        .bind(f.user_id)
+        .execute(&st.db)
+        .await?;
+    let members = server_member_ids(&st.db, id).await;
+    refresh(&st, &[f.user_id]).await;
+    server_changed(&st, &members, id).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Leave (uid == me) or kick (owner only).
+async fn remove_member(State(st): State<AppState>, h: HeaderMap, Path((id, uid)): Path<(i64, i64)>) -> J {
+    let me = auth(&st.db, &h).await?;
+    let owner: Option<i64> = sqlx::query_scalar("SELECT owner_id FROM servers WHERE id=$1").bind(id).fetch_optional(&st.db).await?;
+    let Some(owner) = owner else {
+        return Err(ApiErr(StatusCode::NOT_FOUND, "сервер не найден".into()));
+    };
+    if uid == owner {
+        return Err(bad("владелец не может выйти — удали сервер"));
+    }
+    if uid != me.id && me.id != owner {
+        return Err(forbidden("кикать может только владелец"));
+    }
+    let before = server_member_ids(&st.db, id).await;
+    sqlx::query("DELETE FROM server_members WHERE server_id=$1 AND user_id=$2")
+        .bind(id)
+        .bind(uid)
+        .execute(&st.db)
+        .await?;
+    refresh(&st, &[uid]).await;
+    server_changed(&st, &before, id).await;
+    Ok(Json(json!({"ok": true})))
 }
 
 #[derive(Deserialize)]
@@ -307,22 +721,31 @@ struct NewChannel {
     kind: String,
 }
 
-async fn create_channel(State(st): State<AppState>, h: HeaderMap, Json(c): Json<NewChannel>) -> R<Json<serde_json::Value>> {
-    auth(&st.db, &h).await?;
+async fn create_channel(State(st): State<AppState>, h: HeaderMap, Path(id): Path<i64>, Json(c): Json<NewChannel>) -> J {
+    let me = auth(&st.db, &h).await?;
+    if !is_member(&st.db, id, me.id).await? {
+        return Err(forbidden("ты не участник этого сервера"));
+    }
     let name = c.name.trim();
     if name.is_empty() || name.chars().count() > 32 || !(c.kind == "text" || c.kind == "voice") {
         return Err(bad("неверное имя или тип канала"));
     }
-    let id: i64 = sqlx::query_scalar("INSERT INTO channels (name, kind) VALUES ($1,$2) RETURNING id")
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM channels WHERE server_id=$1").bind(id).fetch_one(&st.db).await?;
+    if count >= 50 {
+        return Err(bad("максимум 50 каналов"));
+    }
+    let cid: i64 = sqlx::query_scalar("INSERT INTO channels (name, kind, server_id) VALUES ($1,$2,$3) RETURNING id")
         .bind(name)
         .bind(&c.kind)
+        .bind(id)
         .fetch_one(&st.db)
         .await?;
-    let ch = json!({"id": id, "name": name, "kind": c.kind});
-    st.hub.read().await.broadcast(&json!({"t": "channel_created", "channel": ch}).to_string());
-    Ok(Json(ch))
+    let members = server_member_ids(&st.db, id).await;
+    server_changed(&st, &members, id).await;
+    Ok(Json(json!({"id": cid, "name": name, "kind": c.kind, "server_id": id})))
 }
 
+// ---------- messages ----------
 #[derive(Deserialize)]
 struct Page {
     before: Option<i64>,
@@ -332,7 +755,7 @@ struct Page {
 const MSG_SELECT: &str = "SELECT m.id, m.channel_id, m.user_id, u.username, m.kind, m.content, m.attachment_id,
     extract(epoch from m.created_at)::bigint AS ts FROM messages m JOIN users u ON u.id=m.user_id";
 
-fn msg_json(r: &sqlx::postgres::PgRow) -> serde_json::Value {
+fn msg_json(r: &sqlx::postgres::PgRow) -> Value {
     json!({
         "id": r.get::<i64,_>("id"),
         "channel_id": r.get::<i64,_>("channel_id"),
@@ -345,8 +768,11 @@ fn msg_json(r: &sqlx::postgres::PgRow) -> serde_json::Value {
     })
 }
 
-async fn list_messages(State(st): State<AppState>, h: HeaderMap, Path(id): Path<i64>, Query(p): Query<Page>) -> R<Json<serde_json::Value>> {
-    auth(&st.db, &h).await?;
+async fn list_messages(State(st): State<AppState>, h: HeaderMap, Path(id): Path<i64>, Query(p): Query<Page>) -> J {
+    let me = auth(&st.db, &h).await?;
+    if !can_access(&st.db, me.id, id).await? {
+        return Err(forbidden("нет доступа к каналу"));
+    }
     let limit = p.limit.unwrap_or(50).clamp(1, 100);
     let rows = sqlx::query(&format!(
         "{MSG_SELECT} WHERE m.channel_id=$1 AND ($2::bigint IS NULL OR m.id < $2) ORDER BY m.id DESC LIMIT $3"
@@ -357,12 +783,12 @@ async fn list_messages(State(st): State<AppState>, h: HeaderMap, Path(id): Path<
     .fetch_all(&st.db)
     .await?;
     let mut v: Vec<_> = rows.iter().map(msg_json).collect();
-    v.reverse(); // oldest first
+    v.reverse();
     Ok(Json(json!(v)))
 }
 
 // ---------- attachments ----------
-async fn upload(State(st): State<AppState>, h: HeaderMap, body: Bytes) -> R<Json<serde_json::Value>> {
+async fn upload(State(st): State<AppState>, h: HeaderMap, body: Bytes) -> J {
     let u = auth(&st.db, &h).await?;
     if body.is_empty() || body.len() > MAX_UPLOAD {
         return Err(bad("файл больше 5 МБ"));
@@ -383,43 +809,42 @@ async fn upload(State(st): State<AppState>, h: HeaderMap, body: Bytes) -> R<Json
 }
 
 async fn download(State(st): State<AppState>, h: HeaderMap, Path(id): Path<i64>) -> R<Response> {
-    auth(&st.db, &h).await?;
-    let row = sqlx::query("SELECT mime, data FROM attachments WHERE id=$1")
-        .bind(id)
-        .fetch_optional(&st.db)
-        .await?
-        .ok_or(ApiErr(StatusCode::NOT_FOUND, "нет такого файла".into()))?;
+    let me = auth(&st.db, &h).await?;
+    let row = sqlx::query(
+        "SELECT a.mime, a.data FROM attachments a WHERE a.id=$1 AND (a.user_id=$2 OR EXISTS (
+            SELECT 1 FROM messages m WHERE m.attachment_id=a.id AND can_access(m.channel_id, $2)))",
+    )
+    .bind(id)
+    .bind(me.id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or(ApiErr(StatusCode::NOT_FOUND, "нет такого файла".into()))?;
     let mime: String = row.get("mime");
     let data: Vec<u8> = row.get("data");
-    Ok((
-        [(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "private, max-age=31536000".into())],
-        data,
-    )
-        .into_response())
+    Ok(([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "private, max-age=31536000".into())], data).into_response())
 }
 
-// ---------- GIFs (GIPHY proxy, key stays on server) ----------
+// ---------- GIFs ----------
 #[derive(Deserialize)]
 struct GifQ {
     q: Option<String>,
 }
 
-async fn gifs(State(st): State<AppState>, h: HeaderMap, Query(q): Query<GifQ>) -> R<Json<serde_json::Value>> {
+async fn gifs(State(st): State<AppState>, h: HeaderMap, Query(q): Query<GifQ>) -> J {
     auth(&st.db, &h).await?;
     let Some(key) = &st.giphy_key else {
         return Err(bad("на сервере не задан GIPHY_API_KEY"));
     };
     let query = q.q.unwrap_or_default();
-    let (url, params): (&str, Vec<(&str, String)>) = if query.trim().is_empty() {
+    let (url, mut params): (&str, Vec<(&str, String)>) = if query.trim().is_empty() {
         ("https://api.giphy.com/v1/gifs/trending", vec![])
     } else {
         ("https://api.giphy.com/v1/gifs/search", vec![("q", query)])
     };
-    let mut params = params;
     params.push(("api_key", key.clone()));
     params.push(("limit", "24".into()));
     params.push(("rating", "pg-13".into()));
-    let resp: serde_json::Value = st
+    let resp: Value = st
         .http
         .get(url)
         .query(&params)
@@ -429,7 +854,6 @@ async fn gifs(State(st): State<AppState>, h: HeaderMap, Query(q): Query<GifQ>) -
         .json()
         .await
         .map_err(|_| bad("GIPHY вернул ерунду"))?;
-    // Only small renditions: keeps client RAM low.
     let out: Vec<_> = resp["data"]
         .as_array()
         .map(|a| {
@@ -467,26 +891,21 @@ enum ClientMsg {
         kind: String,
         attachment_id: Option<i64>,
     },
-    VoiceJoin { channel_id: i64 },
+    VoiceJoin {
+        channel_id: i64,
+    },
     VoiceLeave,
-    Speaking { on: bool },
+    Speaking {
+        on: bool,
+    },
     Ping,
 }
 fn default_kind() -> String {
     "text".into()
 }
 
-#[derive(Serialize)]
-struct Ready<'a> {
-    t: &'a str,
-    user: serde_json::Value,
-    online: Vec<serde_json::Value>,
-    voice: HashMap<i64, Vec<i64>>,
-}
-
 async fn ws_conn(st: AppState, user: User, sock: WebSocket) {
     let (mut sink, mut stream) = sock.split();
-    // Bounded queue: if a slow client lags, voice packets get dropped instead of eating server RAM.
     let (tx, mut rx) = mpsc::channel::<Message>(256);
 
     let conn_id = {
@@ -495,13 +914,13 @@ async fn ws_conn(st: AppState, user: User, sock: WebSocket) {
         let id = hub.next_id;
         let was_online = hub.conns.values().any(|c| c.user_id == user.id);
         hub.conns.insert(id, Conn { user_id: user.id, username: user.username.clone(), tx: tx.clone(), voice: None });
-        let ready = Ready {
-            t: "ready",
-            user: json!({"id": user.id, "username": user.username}),
-            online: hub.online(),
-            voice: hub.voice_map(),
-        };
-        let _ = tx.try_send(Message::Text(serde_json::to_string(&ready).unwrap().into()));
+        let ready = json!({
+            "t": "ready",
+            "user": {"id": user.id, "username": user.username},
+            "online": hub.online(),
+            "voice": hub.voice_map(),
+        });
+        let _ = tx.try_send(Message::Text(ready.to_string().into()));
         if !was_online {
             hub.broadcast(&json!({"t":"presence","user":{"id":user.id,"username":user.username},"online":true}).to_string());
         }
@@ -523,8 +942,6 @@ async fn ws_conn(st: AppState, user: User, sock: WebSocket) {
                 handle_client_msg(&st, &user, conn_id, cm).await;
             }
             Message::Binary(b) => {
-                // Opus frame -> forward to everyone else in the same voice channel,
-                // prefixed with the sender's user id (8 bytes LE).
                 if b.len() > 1500 {
                     continue;
                 }
@@ -545,7 +962,6 @@ async fn ws_conn(st: AppState, user: User, sock: WebSocket) {
         }
     }
 
-    // cleanup
     let mut hub = st.hub.write().await;
     let had_voice = hub.conns.remove(&conn_id).and_then(|c| c.voice).is_some();
     if !hub.conns.values().any(|c| c.user_id == user.id) {
@@ -562,6 +978,9 @@ async fn ws_conn(st: AppState, user: User, sock: WebSocket) {
 async fn handle_client_msg(st: &AppState, user: &User, conn_id: u64, cm: ClientMsg) {
     match cm {
         ClientMsg::Send { channel_id, content, kind, attachment_id } => {
+            if !can_access(&st.db, user.id, channel_id).await.unwrap_or(false) {
+                return;
+            }
             let content = content.trim().to_string();
             let kind = match kind.as_str() {
                 "gif" if content.starts_with("https://") && content.contains("giphy.com/") => "gif",
@@ -573,8 +992,7 @@ async fn handle_client_msg(st: &AppState, user: &User, conn_id: u64, cm: ClientM
             }
             let res = sqlx::query(&format!(
                 "WITH ins AS (INSERT INTO messages (channel_id, user_id, kind, content, attachment_id)
-                 VALUES ($1,$2,$3,$4,$5) RETURNING *)
-                 {} ",
+                 VALUES ($1,$2,$3,$4,$5) RETURNING *) {}",
                 MSG_SELECT.replace("FROM messages m", "FROM ins m")
             ))
             .bind(channel_id)
@@ -586,20 +1004,22 @@ async fn handle_client_msg(st: &AppState, user: &User, conn_id: u64, cm: ClientM
             .await;
             match res {
                 Ok(row) => {
+                    let members = channel_members(&st.db, channel_id).await;
                     let m = json!({"t": "message", "message": msg_json(&row)}).to_string();
-                    st.hub.read().await.broadcast(&m);
+                    st.hub.read().await.send_to(&members, &m);
                 }
                 Err(e) => eprintln!("send failed: {e}"),
             }
         }
         ClientMsg::VoiceJoin { channel_id } => {
-            let is_voice: Option<bool> = sqlx::query_scalar("SELECT kind='voice' FROM channels WHERE id=$1")
+            let ok: Option<bool> = sqlx::query_scalar("SELECT kind IN ('voice','dm') AND can_access(id, $2) FROM channels WHERE id=$1")
                 .bind(channel_id)
+                .bind(user.id)
                 .fetch_optional(&st.db)
                 .await
                 .ok()
                 .flatten();
-            if is_voice != Some(true) {
+            if ok != Some(true) {
                 return;
             }
             let mut hub = st.hub.write().await;

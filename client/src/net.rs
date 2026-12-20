@@ -17,7 +17,18 @@ pub enum Cmd {
     Send { channel_id: i64, content: String, kind: &'static str },
     UploadFile { channel_id: i64, path: std::path::PathBuf },
     UploadRgba { channel_id: i64, w: usize, h: usize, rgba: Vec<u8> },
-    CreateChannel { name: String, kind: String },
+    LoadState,
+    LoadServer(i64),
+    SearchUsers(String),
+    FriendRequest { username: Option<String>, user_id: Option<i64> },
+    FriendAccept(i64),
+    FriendRemove(i64),
+    OpenDm { user_id: i64, call: bool },
+    CreateServer(String),
+    DeleteServer(i64),
+    AddMember { server: i64, user_id: i64 },
+    RemoveMember { server: i64, user_id: i64 },
+    CreateChannel { server: i64, name: String, kind: String },
     SearchGifs(String),
     Fetch { key: String, url: String, auth: bool, mode: FetchMode },
     OpenFull(i64),
@@ -42,7 +53,13 @@ pub enum Ev {
     LoggedIn { url: String, token: String, user: UserInfo },
     AuthExpired,
     Error(String),
-    Channels(Vec<Channel>),
+    Info(String),
+    State(HomeState),
+    ServerDetail(ServerDetail),
+    ServerGone(i64),
+    Search(Vec<UserInfo>),
+    DmOpened { channel_id: i64, call: bool },
+    ServerCreated(i64),
     Messages { channel_id: i64, msgs: Vec<Msg>, older: bool },
     Server(ServerEv),
     Gifs(Vec<GifItem>),
@@ -165,7 +182,7 @@ async fn handle(sh: Arc<Shared>, cmd: Cmd) {
             *sh.base.lock().unwrap() = norm_url(&url);
             *sh.token.lock().unwrap() = token;
             let gen = sh.gen.fetch_add(1, Ordering::SeqCst) + 1;
-            load_channels(&sh).await;
+            load_state(&sh).await;
             ws_loop(sh, gen).await;
         }
         Cmd::Logout => {
@@ -209,18 +226,89 @@ async fn handle(sh: Arc<Shared>, cmd: Cmd) {
             .unwrap_or_else(|_| Err("ошибка".into()));
             upload_and_send(&sh, channel_id, res).await;
         }
-        Cmd::CreateChannel { name, kind } => {
-            let r = sh
-                .http
-                .post(format!("{}/api/channels", sh.base()))
-                .bearer_auth(sh.token())
-                .json(&serde_json::json!({"name": name, "kind": kind}))
-                .send()
-                .await;
-            match r {
-                Ok(resp) if resp.status().is_success() => {} // arrives via ws broadcast
-                Ok(resp) => sh.emit(Ev::Error(api_err(resp).await)),
-                Err(e) => sh.emit(Ev::Error(e.to_string())),
+        Cmd::LoadState => load_state(&sh).await,
+        Cmd::LoadServer(id) => {
+            let url = format!("{}/api/servers/{id}", sh.base());
+            let resp = sh.http.get(&url).bearer_auth(sh.token()).send().await;
+            match resp {
+                Ok(r) if r.status().is_success() => match r.json::<ServerDetail>().await {
+                    Ok(d) => sh.emit(Ev::ServerDetail(d)),
+                    Err(e) => sh.emit(Ev::Error(format!("ответ: {e}"))),
+                },
+                Ok(r) if r.status() == reqwest::StatusCode::FORBIDDEN || r.status() == reqwest::StatusCode::NOT_FOUND => {
+                    sh.emit(Ev::ServerGone(id))
+                }
+                Ok(r) => sh.emit(Ev::Error(api_err(r).await)),
+                Err(e) => sh.emit(Ev::Error(format!("сеть: {e}"))),
+            }
+        }
+        Cmd::SearchUsers(q) => {
+            let url = reqwest::Url::parse_with_params(&format!("{}/api/users/search", sh.base()), &[("q", q)]).unwrap();
+            if let Ok(v) = get_json::<Vec<UserInfo>>(&sh, url.as_str()).await {
+                sh.emit(Ev::Search(v));
+            }
+        }
+        Cmd::FriendRequest { username, user_id } => {
+            match post(&sh, "/api/friends/request", serde_json::json!({"username": username, "user_id": user_id})).await {
+                Ok(v) => {
+                    let name = v["username"].as_str().unwrap_or("").to_string();
+                    let msg = if v["accepted"].as_bool() == Some(true) {
+                        format!("Вы теперь друзья с {name}")
+                    } else {
+                        format!("Заявка отправлена: {name}")
+                    };
+                    sh.emit(Ev::Info(msg));
+                }
+                Err(e) => sh.emit(Ev::Error(e)),
+            }
+        }
+        Cmd::FriendAccept(uid) => {
+            if let Err(e) = post(&sh, "/api/friends/accept", serde_json::json!({"user_id": uid})).await {
+                sh.emit(Ev::Error(e));
+            }
+        }
+        Cmd::FriendRemove(uid) => {
+            if let Err(e) = post(&sh, "/api/friends/remove", serde_json::json!({"user_id": uid})).await {
+                sh.emit(Ev::Error(e));
+            }
+        }
+        Cmd::OpenDm { user_id, call } => match post(&sh, "/api/dms", serde_json::json!({"user_id": user_id})).await {
+            Ok(v) => {
+                if let Some(id) = v["channel_id"].as_i64() {
+                    load_state(&sh).await;
+                    sh.emit(Ev::DmOpened { channel_id: id, call });
+                }
+            }
+            Err(e) => sh.emit(Ev::Error(e)),
+        },
+        Cmd::CreateServer(name) => match post(&sh, "/api/servers", serde_json::json!({"name": name})).await {
+            Ok(v) => {
+                if let Some(id) = v["id"].as_i64() {
+                    load_state(&sh).await;
+                    sh.emit(Ev::ServerCreated(id));
+                }
+            }
+            Err(e) => sh.emit(Ev::Error(e)),
+        },
+        Cmd::DeleteServer(id) => {
+            if let Err(e) = send_req(&sh, reqwest::Method::DELETE, &format!("/api/servers/{id}"), None).await {
+                sh.emit(Ev::Error(e));
+            }
+        }
+        Cmd::AddMember { server, user_id } => {
+            match post(&sh, &format!("/api/servers/{server}/members"), serde_json::json!({"user_id": user_id})).await {
+                Ok(_) => sh.emit(Ev::Info("Друг приглашён на сервер".into())),
+                Err(e) => sh.emit(Ev::Error(e)),
+            }
+        }
+        Cmd::RemoveMember { server, user_id } => {
+            if let Err(e) = send_req(&sh, reqwest::Method::DELETE, &format!("/api/servers/{server}/members/{user_id}"), None).await {
+                sh.emit(Ev::Error(e));
+            }
+        }
+        Cmd::CreateChannel { server, name, kind } => {
+            if let Err(e) = post(&sh, &format!("/api/servers/{server}/channels"), serde_json::json!({"name": name, "kind": kind})).await {
+                sh.emit(Ev::Error(e));
             }
         }
         Cmd::SearchGifs(q) => {
@@ -373,15 +461,35 @@ async fn get_json<T: serde::de::DeserializeOwned>(sh: &Shared, url: &str) -> Res
     resp.json::<T>().await.map_err(|e| format!("ответ: {e}"))
 }
 
-async fn load_channels(sh: &Shared) {
-    let url = format!("{}/api/channels", sh.base());
+async fn load_state(sh: &Shared) {
+    let url = format!("{}/api/state", sh.base());
     for attempt in 0..3 {
-        match get_json::<Vec<Channel>>(sh, &url).await {
-            Ok(ch) => return sh.emit(Ev::Channels(ch)),
+        match get_json::<HomeState>(sh, &url).await {
+            Ok(st) => return sh.emit(Ev::State(st)),
             Err(e) if attempt == 2 => sh.emit(Ev::Error(e)),
             Err(_) => tokio::time::sleep(Duration::from_secs(3)).await,
         }
     }
+}
+
+async fn send_req(sh: &Shared, method: reqwest::Method, path: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+    let mut rq = sh.http.request(method, format!("{}{path}", sh.base())).bearer_auth(sh.token());
+    if let Some(b) = body {
+        rq = rq.json(&b);
+    }
+    let resp = rq.send().await.map_err(|e| format!("сеть: {e}"))?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        sh.emit(Ev::AuthExpired);
+        return Err("сессия истекла, войди заново".into());
+    }
+    if !resp.status().is_success() {
+        return Err(api_err(resp).await);
+    }
+    Ok(resp.json().await.unwrap_or_default())
+}
+
+async fn post(sh: &Shared, path: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
+    send_req(sh, reqwest::Method::POST, path, Some(body)).await
 }
 
 async fn ws_loop(sh: Arc<Shared>, gen: u64) {

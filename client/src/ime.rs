@@ -137,7 +137,8 @@ pub fn request_mic_permission() -> bool {
         }
         Ok(granted)
     })();
-    res.unwrap_or(false)
+    // if JNI fails, don't block voice — Android will just refuse the mic
+    res.unwrap_or(true)
 }
 
 #[cfg(not(target_os = "android"))]

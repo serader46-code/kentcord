@@ -45,3 +45,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Our copy of egui_glow: highp shaders so text isn't garbled on phone GPUs.
+[patch.crates-io]
+egui_glow = { path = "vendor/egui_glow" }

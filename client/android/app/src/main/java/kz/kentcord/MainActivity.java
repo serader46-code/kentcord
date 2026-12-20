@@ -1,5 +1,7 @@
 package kz.kentcord;
 
+import android.Manifest;
+import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.view.View;
 import androidx.core.graphics.Insets;
@@ -24,5 +26,20 @@ public class MainActivity extends GameActivity {
             v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
             return WindowInsetsCompat.CONSUMED;
         });
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // Ask for the microphone every time the app opens until it's allowed.
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] { Manifest.permission.RECORD_AUDIO }, 1);
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        // Don't kill the app (and the voice call) on the system back button — just go to background.
+        moveTaskToBack(true);
     }
 }
