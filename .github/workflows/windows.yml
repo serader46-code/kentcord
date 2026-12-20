@@ -18,8 +18,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: client
-      - name: Build
+            - name: Build
         working-directory: client
+        env:
+          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
         run: cargo build --release
       - name: Rename
         run: copy client\target\release\kentcord.exe Kentcord.exe
