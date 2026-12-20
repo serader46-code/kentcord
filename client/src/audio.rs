@@ -14,6 +14,8 @@ pub struct Shared {
     pub muted: AtomicBool,
     pub deafened: AtomicBool,
     pub active: AtomicBool,
+    pub transmit: AtomicBool, // send to server (in a voice channel)
+    pub loopback: AtomicBool, // mic test: hear yourself
     pub mic_level: AtomicU32, // f32 bits
     pub vad: AtomicU32,       // f32 bits
     pub volume: AtomicU32,    // f32 bits
@@ -108,6 +110,8 @@ impl Audio {
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             active: AtomicBool::new(false),
+            transmit: AtomicBool::new(false),
+            loopback: AtomicBool::new(false),
             mic_level: AtomicU32::new(0),
             vad: AtomicU32::new(0.015f32.to_bits()),
             volume: AtomicU32::new(1.0f32.to_bits()),
@@ -329,6 +333,11 @@ fn encoder_thread(sh: Arc<Shared>, rx: mpsc::Receiver<Vec<f32>>, in_rate: u32, n
     let mut out = vec![0u8; 1275];
     let mut hang = 0u32;
     let mut speaking = false;
+    // mic test: decode our own packets and play them back
+    let mut self_dec = opus::Decoder::new(RATE, opus::Channels::Mono).ok();
+    let mut self_rs = Lin::new(RATE, sh.out_rate.load(Ordering::Relaxed));
+    let mut self_pcm = vec![0f32; FRAME * 6];
+    let mut self_out = Vec::with_capacity(FRAME * 2);
     while let Ok(chunk) = rx.recv() {
         tmp.clear();
         rs.run(&chunk, &mut tmp);
@@ -344,18 +353,41 @@ fn encoder_thread(sh: Arc<Shared>, rx: mpsc::Receiver<Vec<f32>>, in_rate: u32, n
                 hang -= 1;
             }
             let now = hang > 0 && !blocked;
+            let transmit = sh.transmit.load(Ordering::Relaxed);
+            let loopback = sh.loopback.load(Ordering::Relaxed);
             if now != speaking {
                 speaking = now;
-                let _ = net.send(Cmd::Speaking(now));
+                if transmit {
+                    let _ = net.send(Cmd::Speaking(now));
+                }
             }
-            if now {
+            if now && (transmit || loopback) {
                 if let Ok(n) = enc.encode_float(&frame, &mut out) {
-                    let _ = net.send(Cmd::VoiceOut(out[..n].to_vec()));
+                    if transmit {
+                        let _ = net.send(Cmd::VoiceOut(out[..n].to_vec()));
+                    }
+                    if loopback {
+                        if let Some(d) = self_dec.as_mut() {
+                            if let Ok(m) = d.decode_float(&out[..n], &mut self_pcm, false) {
+                                self_out.clear();
+                                self_rs.run(&self_pcm[..m], &mut self_out);
+                                if let Ok(mut mx) = sh.mixer.lock() {
+                                    let b = mx.entry(0).or_default();
+                                    b.q.extend(self_out.iter().copied());
+                                    let max = sh.out_rate.load(Ordering::Relaxed) as usize / 4;
+                                    if b.q.len() > max {
+                                        let drop = b.q.len() - max / 2;
+                                        b.q.drain(..drop);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
-    if speaking {
+    if speaking && sh.transmit.load(Ordering::Relaxed) {
         let _ = net.send(Cmd::Speaking(false));
     }
     setf(&sh.mic_level, 0.0);

@@ -23,6 +23,9 @@ struct Config {
     output: Option<String>,
     vad: Option<f32>,
     volume: Option<f32>,
+    #[serde(default)]
+    theme: String,
+    accent: Option<[u8; 3]>,
 }
 
 fn config_path() -> std::path::PathBuf {
@@ -44,15 +47,52 @@ fn save_config(c: &Config) {
     let _ = std::fs::write(p, serde_json::to_vec_pretty(c).unwrap());
 }
 
-// ---------------- colors ----------------
-const BG_DARK: Color32 = Color32::from_rgb(30, 31, 34);
-const BG_SIDE: Color32 = Color32::from_rgb(43, 45, 49);
-const BG_MAIN: Color32 = Color32::from_rgb(49, 51, 56);
-const BG_INPUT: Color32 = Color32::from_rgb(56, 58, 64);
-const ACCENT: Color32 = Color32::from_rgb(88, 101, 242);
+// ---------------- colors / themes ----------------
 const GREEN: Color32 = Color32::from_rgb(35, 165, 90);
 const RED: Color32 = Color32::from_rgb(218, 55, 60);
-const MUTED: Color32 = Color32::from_rgb(148, 155, 164);
+
+#[derive(Clone, Copy)]
+struct Theme {
+    light: bool,
+    dark: Color32,   // darkest background (login, user panel)
+    side: Color32,   // side panels
+    main: Color32,   // chat background
+    input: Color32,  // input boxes
+    hover: Color32,
+    selected: Color32,
+    text: Color32,   // headings, names
+    msg: Color32,    // message text
+    muted: Color32,
+    accent: Color32,
+}
+
+const fn c(r: u8, g: u8, b: u8) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+const THEMES: [(&str, Theme); 6] = [
+    ("Тёмная", Theme { light: false, dark: c(30, 31, 34), side: c(43, 45, 49), main: c(49, 51, 56), input: c(56, 58, 64), hover: c(53, 55, 60), selected: c(64, 66, 73), text: c(242, 243, 245), msg: c(219, 222, 225), muted: c(148, 155, 164), accent: c(88, 101, 242) }),
+    ("AMOLED", Theme { light: false, dark: c(0, 0, 0), side: c(8, 8, 9), main: c(0, 0, 0), input: c(22, 22, 24), hover: c(20, 20, 22), selected: c(32, 32, 36), text: c(245, 245, 245), msg: c(220, 220, 222), muted: c(130, 133, 140), accent: c(88, 101, 242) }),
+    ("Светлая", Theme { light: true, dark: c(227, 229, 232), side: c(242, 243, 245), main: c(255, 255, 255), input: c(235, 237, 239), hover: c(228, 230, 233), selected: c(212, 215, 220), text: c(6, 6, 7), msg: c(46, 51, 56), muted: c(92, 94, 102), accent: c(88, 101, 242) }),
+    ("Фиолетовая", Theme { light: false, dark: c(18, 10, 30), side: c(28, 17, 45), main: c(36, 22, 58), input: c(50, 32, 78), hover: c(45, 28, 70), selected: c(60, 38, 92), text: c(245, 240, 255), msg: c(222, 214, 240), muted: c(160, 145, 190), accent: c(168, 85, 247) }),
+    ("Розовая", Theme { light: false, dark: c(36, 18, 28), side: c(54, 27, 41), main: c(66, 33, 50), input: c(84, 43, 63), hover: c(76, 39, 58), selected: c(98, 50, 74), text: c(255, 240, 248), msg: c(240, 218, 230), muted: c(196, 150, 175), accent: c(236, 72, 153) }),
+    ("Зелёная", Theme { light: false, dark: c(5, 14, 8), side: c(10, 24, 14), main: c(13, 31, 18), input: c(20, 44, 27), hover: c(18, 40, 24), selected: c(26, 56, 34), text: c(232, 255, 238), msg: c(205, 235, 213), muted: c(120, 165, 132), accent: c(34, 197, 94) }),
+];
+
+static THEME: std::sync::RwLock<Theme> = std::sync::RwLock::new(THEMES[0].1);
+
+fn th() -> Theme {
+    *THEME.read().unwrap()
+}
+
+fn apply_theme(ctx: &egui::Context, name: &str, accent: Option<[u8; 3]>) {
+    let mut t = THEMES.iter().find(|(n, _)| *n == name).map(|x| x.1).unwrap_or(THEMES[0].1);
+    if let Some([r, g, b]) = accent {
+        t.accent = c(r, g, b);
+    }
+    *THEME.write().unwrap() = t;
+    style(ctx);
+}
 
 fn name_color(name: &str) -> Color32 {
     const P: [Color32; 8] = [
@@ -199,15 +239,16 @@ struct App {
     settings_open: bool,
     devices: (Vec<String>, Vec<String>),
     show_members: bool,
+    mic_test: bool,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext) -> Self {
-        style(&cc.egui_ctx);
         let (vin_tx, vin_rx) = mpsc::sync_channel(200);
         let (net, ev) = net::spawn(cc.egui_ctx.clone(), vin_tx);
         let audio = audio::Audio::new(net.clone(), vin_rx);
         let cfg = load_config();
+        apply_theme(&cc.egui_ctx, &cfg.theme, cfg.accent);
         if let Some(v) = cfg.vad {
             audio.shared.set_vad(v);
         }
@@ -247,6 +288,7 @@ impl App {
             settings_open: false,
             devices: (vec![], vec![]),
             show_members: true,
+            mic_test: false,
             cfg,
         };
         if app.cfg.url.is_empty() {
@@ -389,15 +431,34 @@ impl App {
         if self.my_voice == Some(id) {
             return;
         }
+        let was_running = self.my_voice.is_some() || self.mic_test;
         self.my_voice = Some(id);
+        self.audio.shared.transmit.store(true, Ordering::Relaxed);
         let _ = self.net.send(Cmd::VoiceJoin(id));
-        self.audio.start(self.cfg.input.clone(), self.cfg.output.clone());
+        if !was_running {
+            self.audio.start(self.cfg.input.clone(), self.cfg.output.clone());
+        }
     }
 
     fn leave_voice(&mut self) {
         if self.my_voice.take().is_some() {
+            self.audio.shared.transmit.store(false, Ordering::Relaxed);
             let _ = self.net.send(Cmd::VoiceLeave);
-            self.audio.stop();
+            if !self.mic_test {
+                self.audio.stop();
+            }
+        }
+    }
+
+    fn set_mic_test(&mut self, on: bool) {
+        self.mic_test = on;
+        self.audio.shared.loopback.store(on, Ordering::Relaxed);
+        if self.my_voice.is_none() {
+            if on {
+                self.audio.start(self.cfg.input.clone(), self.cfg.output.clone());
+            } else {
+                self.audio.stop();
+            }
         }
     }
 
@@ -439,18 +500,18 @@ impl App {
 
     // ---------------- UI ----------------
     fn login_ui(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().frame(egui::Frame::default().fill(BG_DARK)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::default().fill(th().dark)).show(ctx, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space((ui.available_height() / 2.0 - 190.0).max(20.0));
-                egui::Frame::default().fill(BG_MAIN).inner_margin(24.0).corner_radius(8.0).show(ui, |ui| {
+                egui::Frame::default().fill(th().main).inner_margin(24.0).corner_radius(8.0).show(ui, |ui| {
                     ui.set_width(340.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("KENTCORD").size(26.0).strong().color(Color32::WHITE));
-                        ui.label(RichText::new(if self.l_register { "Регистрация" } else { "С возвращением!" }).color(MUTED));
+                        ui.label(RichText::new("KENTCORD").size(26.0).strong().color(th().text));
+                        ui.label(RichText::new(if self.l_register { "Регистрация" } else { "С возвращением!" }).color(th().muted));
                     });
                     ui.add_space(12.0);
                     let field = |ui: &mut egui::Ui, label: &str, val: &mut String, pass: bool| {
-                        ui.label(RichText::new(label).small().color(MUTED));
+                        ui.label(RichText::new(label).small().color(th().muted));
                         ui.add(egui::TextEdit::singleline(val).password(pass).desired_width(f32::INFINITY));
                         ui.add_space(6.0);
                     };
@@ -468,7 +529,7 @@ impl App {
                     } else {
                         "Войти"
                     };
-                    let btn = egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(ACCENT).min_size(Vec2::new(340.0, 34.0));
+                    let btn = egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(th().accent).min_size(Vec2::new(340.0, 34.0));
                     let enter = ui.input(|i| i.key_pressed(Key::Enter));
                     if (ui.add_enabled(!self.busy, btn).clicked() || (enter && !self.busy)) && !self.cfg.username.is_empty() {
                         self.busy = true;
@@ -486,7 +547,7 @@ impl App {
                         self.l_register = !self.l_register;
                     }
                     if self.busy {
-                        ui.label(RichText::new("Если сервер спал — просыпается до минуты").small().color(MUTED));
+                        ui.label(RichText::new("Если сервер спал — просыпается до минуты").small().color(th().muted));
                     }
                 });
             });
@@ -497,11 +558,11 @@ impl App {
         egui::SidePanel::left("channels")
             .exact_width(232.0)
             .resizable(false)
-            .frame(egui::Frame::default().fill(BG_SIDE))
+            .frame(egui::Frame::default().fill(th().side))
             .show(ctx, |ui| {
                 egui::Frame::default().inner_margin(egui::Margin::symmetric(12, 12)).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("KENTCORD").strong().size(16.0).color(Color32::WHITE));
+                        ui.label(RichText::new("KENTCORD").strong().size(16.0).color(th().text));
                         let (rect, resp) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
                         ui.painter().circle_filled(rect.center(), 4.5, if self.ws_ok { GREEN } else { RED });
                         resp.on_hover_text(if self.ws_ok { "подключено" } else { "переподключение…" });
@@ -511,7 +572,7 @@ impl App {
 
                 // user panel at the bottom
                 egui::TopBottomPanel::bottom("me_panel")
-                    .frame(egui::Frame::default().fill(Color32::from_rgb(35, 36, 40)).inner_margin(8.0))
+                    .frame(egui::Frame::default().fill(th().dark).inner_margin(8.0))
                     .show_inside(ui, |ui| self.me_panel(ui));
 
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -527,10 +588,10 @@ impl App {
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             let title = if kind == "text" { "ТЕКСТОВЫЕ КАНАЛЫ" } else { "ГОЛОСОВЫЕ КАНАЛЫ" };
-            ui.label(RichText::new(title).small().strong().color(MUTED));
+            ui.label(RichText::new(title).small().strong().color(th().muted));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
-                if ui.add(egui::Button::new(RichText::new("+").color(MUTED)).frame(false)).on_hover_text("создать канал").clicked() {
+                if ui.add(egui::Button::new(RichText::new("+").color(th().muted)).frame(false)).on_hover_text("создать канал").clicked() {
                     self.new_channel = Some((String::new(), kind == "voice"));
                 }
             });
@@ -542,14 +603,14 @@ impl App {
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), egui::Sense::click());
             let rect = rect.shrink2(Vec2::new(8.0, 1.0));
             let bg = if selected {
-                Color32::from_rgb(64, 66, 73)
+                th().selected
             } else if resp.hovered() {
-                Color32::from_rgb(53, 55, 60)
+                th().hover
             } else {
                 Color32::TRANSPARENT
             };
             ui.painter().rect_filled(rect, 4.0, bg);
-            let col = if selected || resp.hovered() { Color32::WHITE } else { MUTED };
+            let col = if selected || resp.hovered() { th().text } else { th().muted };
             ui.painter().text(rect.left_center() + Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, format!("{icon}  {}", c.name), egui::FontId::proportional(15.0), col);
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             if resp.clicked() {
@@ -574,7 +635,7 @@ impl App {
                             }
                             let first: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
                             p.text(rect.center(), egui::Align2::CENTER_CENTER, first, egui::FontId::proportional(10.0), Color32::WHITE);
-                            ui.label(RichText::new(name).color(if talking { Color32::WHITE } else { MUTED }));
+                            ui.label(RichText::new(name).color(if talking { th().text } else { th().muted }));
                         });
                     }
                 }
@@ -589,7 +650,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Голос подключён").color(GREEN).strong().small());
-                    ui.label(RichText::new(name).small().color(MUTED));
+                    ui.label(RichText::new(name).small().color(th().muted));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add(egui::Button::new(RichText::new("Выйти").small().color(Color32::WHITE)).fill(RED)).on_hover_text("отключиться").clicked() {
@@ -601,19 +662,19 @@ impl App {
         }
         ui.horizontal(|ui| {
             let me = self.me.as_ref().map(|m| m.username.clone()).unwrap_or_else(|| self.cfg.username.clone());
-            ui.label(RichText::new(&me).strong().color(Color32::WHITE));
+            ui.label(RichText::new(&me).strong().color(th().text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(egui::Button::new("⚙").frame(false)).on_hover_text("настройки").clicked() {
                     self.settings_open = true;
                     self.devices = audio::list_devices();
                 }
                 let deaf = sh.deafened.load(Ordering::Relaxed);
-                let t = RichText::new("🎧").color(if deaf { RED } else { Color32::WHITE });
+                let t = RichText::new("🎧").color(if deaf { RED } else { th().text });
                 if ui.add(egui::Button::new(t).frame(false)).on_hover_text("заглушить звук").clicked() {
                     sh.deafened.store(!deaf, Ordering::Relaxed);
                 }
                 let muted = sh.muted.load(Ordering::Relaxed);
-                let t = RichText::new("🎤").color(if muted { RED } else { Color32::WHITE });
+                let t = RichText::new("🎤").color(if muted { RED } else { th().text });
                 if ui.add(egui::Button::new(t).frame(false)).on_hover_text("выключить микрофон").clicked() {
                     sh.muted.store(!muted, Ordering::Relaxed);
                 }
@@ -628,9 +689,9 @@ impl App {
         egui::SidePanel::right("members")
             .exact_width(200.0)
             .resizable(false)
-            .frame(egui::Frame::default().fill(BG_SIDE).inner_margin(12.0))
+            .frame(egui::Frame::default().fill(th().side).inner_margin(12.0))
             .show(ctx, |ui| {
-                ui.label(RichText::new(format!("В СЕТИ — {}", self.online.len())).small().strong().color(MUTED));
+                ui.label(RichText::new(format!("В СЕТИ — {}", self.online.len())).small().strong().color(th().muted));
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for name in self.online.values() {
@@ -652,8 +713,8 @@ impl App {
         let now_ms = self.started.elapsed().as_millis() as u64;
         let mut animating = false;
         let Some(cid) = self.current else {
-            egui::CentralPanel::default().frame(egui::Frame::default().fill(BG_MAIN)).show(ctx, |ui| {
-                ui.centered_and_justified(|ui| ui.label(RichText::new("Загрузка…").color(MUTED)));
+            egui::CentralPanel::default().frame(egui::Frame::default().fill(th().main)).show(ctx, |ui| {
+                ui.centered_and_justified(|ui| ui.label(RichText::new("Загрузка…").color(th().muted)));
             });
             return;
         };
@@ -665,10 +726,10 @@ impl App {
 
         // header
         egui::TopBottomPanel::top("chat_header")
-            .frame(egui::Frame::default().fill(BG_MAIN).inner_margin(egui::Margin::symmetric(16, 10)))
+            .frame(egui::Frame::default().fill(th().main).inner_margin(egui::Margin::symmetric(16, 10)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("#  {cname}")).strong().size(15.0).color(Color32::WHITE));
+                    ui.label(RichText::new(format!("#  {cname}")).strong().size(15.0).color(th().text));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(egui::Button::new("👥").frame(false)).on_hover_text("участники").clicked() {
                             self.show_members = !self.show_members;
@@ -679,9 +740,9 @@ impl App {
 
         // input
         egui::TopBottomPanel::bottom("chat_input_panel")
-            .frame(egui::Frame::default().fill(BG_MAIN).inner_margin(egui::Margin { left: 16, right: 16, top: 4, bottom: 16 }))
+            .frame(egui::Frame::default().fill(th().main).inner_margin(egui::Margin { left: 16, right: 16, top: 4, bottom: 16 }))
             .show(ctx, |ui| {
-                egui::Frame::default().fill(BG_INPUT).corner_radius(8.0).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                egui::Frame::default().fill(th().input).corner_radius(8.0).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if ui.add(egui::Button::new(RichText::new("➕").size(16.0)).frame(false)).on_hover_text("отправить скрин (или Ctrl+V)").clicked() {
                             self.pick_file();
@@ -723,7 +784,7 @@ impl App {
         // messages
         let mut open_full = None;
         let mut load_older = None;
-        egui::CentralPanel::default().frame(egui::Frame::default().fill(BG_MAIN)).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::default().fill(th().main)).show(ctx, |ui| {
             egui::ScrollArea::vertical()
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
@@ -740,7 +801,7 @@ impl App {
                     let Some(msgs) = msgs else { return };
                     if msgs.is_empty() {
                         ui.add_space(40.0);
-                        ui.vertical_centered(|ui| ui.label(RichText::new(format!("Это начало канала #{cname}")).size(18.0).color(Color32::WHITE)));
+                        ui.vertical_centered(|ui| ui.label(RichText::new(format!("Это начало канала #{cname}")).size(18.0).color(th().text)));
                     }
                     let mut prev: Option<&Msg> = None;
                     for m in msgs {
@@ -760,7 +821,7 @@ impl App {
                                 if !grouped {
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new(&m.username).strong().color(name_color(&m.username)));
-                                        ui.label(RichText::new(fmt_time(m.ts)).small().color(MUTED));
+                                        ui.label(RichText::new(fmt_time(m.ts)).small().color(th().muted));
                                     });
                                 }
                                 match m.kind.as_str() {
@@ -772,7 +833,7 @@ impl App {
                                                 ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(tex, size)).corner_radius(6.0));
                                             }
                                             None if self.images.failed(&key) => {
-                                                ui.label(RichText::new("[гифка не загрузилась]").color(MUTED));
+                                                ui.label(RichText::new("[гифка не загрузилась]").color(th().muted));
                                             }
                                             None => {
                                                 ui.add_sized([200.0, 120.0], egui::Spinner::new());
@@ -794,7 +855,7 @@ impl App {
                                                     }
                                                 }
                                                 None if self.images.failed(&key) => {
-                                                    ui.label(RichText::new("[скрин не загрузился]").color(MUTED));
+                                                    ui.label(RichText::new("[скрин не загрузился]").color(th().muted));
                                                 }
                                                 None => {
                                                     ui.add_sized([300.0, 160.0], egui::Spinner::new());
@@ -803,7 +864,7 @@ impl App {
                                         }
                                     }
                                     _ => {
-                                        ui.add(egui::Label::new(RichText::new(&m.content).color(Color32::from_rgb(219, 222, 225))).wrap().selectable(true));
+                                        ui.add(egui::Label::new(RichText::new(&m.content).color(th().msg)).wrap().selectable(true));
                                     }
                                 }
                             });
@@ -864,7 +925,7 @@ impl App {
                         }
                     });
                 });
-                ui.label(RichText::new("Powered by GIPHY").small().color(MUTED));
+                ui.label(RichText::new("Powered by GIPHY").small().color(th().muted));
             });
         if let (Some(url), Some(c)) = (chosen, self.current) {
             let _ = self.net.send(Cmd::Send { channel_id: c, content: url, kind: "gif" });
@@ -905,8 +966,43 @@ impl App {
         let mut open = true;
         let mut restart = false;
         let sh = self.audio.shared.clone();
+        let mut theme_changed = false;
+        let mut toggle_test = false;
         egui::Window::new("Настройки").open(&mut open).collapsible(false).default_width(380.0).show(ctx, |ui| {
-            ui.label(RichText::new("МИКРОФОН").small().strong().color(MUTED));
+            ui.label(RichText::new("ТЕМА").small().strong().color(th().muted));
+            ui.horizontal_wrapped(|ui| {
+                for (name, t) in THEMES.iter() {
+                    let cur = if self.cfg.theme.is_empty() { THEMES[0].0 } else { self.cfg.theme.as_str() };
+                    let selected = cur == *name;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(54.0, 54.0), egui::Sense::click());
+                    let p = ui.painter();
+                    p.rect_filled(rect, 8.0, t.main);
+                    p.rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(16.0, rect.height())), 8.0, t.side);
+                    p.circle_filled(rect.center() + Vec2::new(8.0, -6.0), 7.0, self.cfg.accent.map(|[r, g, b]| c(r, g, b)).unwrap_or(t.accent));
+                    p.text(rect.center_bottom() - Vec2::new(-4.0, 8.0), egui::Align2::CENTER_CENTER, *name, egui::FontId::proportional(9.0), t.text);
+                    if selected {
+                        p.rect_stroke(rect, 8.0, egui::Stroke::new(2.0, th().accent), egui::StrokeKind::Outside);
+                    }
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.cfg.theme = name.to_string();
+                        theme_changed = true;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Акцент").color(th().muted));
+                let mut col = th().accent;
+                if ui.color_edit_button_srgba(&mut col).changed() {
+                    self.cfg.accent = Some([col.r(), col.g(), col.b()]);
+                    theme_changed = true;
+                }
+                if self.cfg.accent.is_some() && ui.small_button("сбросить").clicked() {
+                    self.cfg.accent = None;
+                    theme_changed = true;
+                }
+            });
+            ui.add_space(10.0);
+            ui.label(RichText::new("МИКРОФОН").small().strong().color(th().muted));
             let cur_in = self.cfg.input.clone().unwrap_or_else(|| "По умолчанию".into());
             egui::ComboBox::from_id_salt("in").selected_text(cur_in).width(340.0).show_ui(ui, |ui| {
                 restart |= ui.selectable_value(&mut self.cfg.input, None, "По умолчанию").changed();
@@ -915,7 +1011,7 @@ impl App {
                 }
             });
             ui.add_space(6.0);
-            ui.label(RichText::new("НАУШНИКИ / КОЛОНКИ").small().strong().color(MUTED));
+            ui.label(RichText::new("НАУШНИКИ / КОЛОНКИ").small().strong().color(th().muted));
             let cur_out = self.cfg.output.clone().unwrap_or_else(|| "По умолчанию".into());
             egui::ComboBox::from_id_salt("out").selected_text(cur_out).width(340.0).show_ui(ui, |ui| {
                 restart |= ui.selectable_value(&mut self.cfg.output, None, "По умолчанию").changed();
@@ -924,27 +1020,32 @@ impl App {
                 }
             });
             ui.add_space(10.0);
-            ui.label(RichText::new("ЧУВСТВИТЕЛЬНОСТЬ МИКРОФОНА").small().strong().color(MUTED));
+            ui.label(RichText::new("ЧУВСТВИТЕЛЬНОСТЬ МИКРОФОНА").small().strong().color(th().muted));
             let mut vad = self.cfg.vad.unwrap_or(0.015);
             let level = sh.mic_level();
             let (rect, _) = ui.allocate_exact_size(Vec2::new(340.0, 8.0), egui::Sense::hover());
             let p = ui.painter();
-            p.rect_filled(rect, 4.0, BG_DARK);
+            p.rect_filled(rect, 4.0, th().dark);
             let frac = (level / 0.1).min(1.0);
             let mut fill = rect;
             fill.set_width(rect.width() * frac);
-            p.rect_filled(fill, 4.0, if level >= vad { GREEN } else { MUTED });
+            p.rect_filled(fill, 4.0, if level >= vad { GREEN } else { th().muted });
             let x = rect.left() + rect.width() * (vad / 0.1).min(1.0);
-            p.line_segment([egui::pos2(x, rect.top() - 3.0), egui::pos2(x, rect.bottom() + 3.0)], egui::Stroke::new(2.0, Color32::WHITE));
+            p.line_segment([egui::pos2(x, rect.top() - 3.0), egui::pos2(x, rect.bottom() + 3.0)], egui::Stroke::new(2.0, th().text));
             if ui.add(egui::Slider::new(&mut vad, 0.002..=0.1).logarithmic(true).show_value(false)).changed() {
                 sh.set_vad(vad);
                 self.cfg.vad = Some(vad);
             }
-            if self.my_voice.is_none() {
-                ui.label(RichText::new("Зайди в голосовой канал, чтобы увидеть уровень микрофона").small().color(MUTED));
+            let label = if self.mic_test { "Остановить проверку" } else { "Проверить микрофон" };
+            let btn = egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(if self.mic_test { RED } else { th().accent });
+            if ui.add(btn).on_hover_text("Ты услышишь себя так, как тебя слышат другие (с задержкой и сжатием)").clicked() {
+                toggle_test = true;
+            }
+            if self.mic_test {
+                ui.label(RichText::new("Говори — должен слышать себя в наушниках. Полоска зелёная = голос передаётся.").small().color(th().muted));
             }
             ui.add_space(10.0);
-            ui.label(RichText::new("ГРОМКОСТЬ").small().strong().color(MUTED));
+            ui.label(RichText::new("ГРОМКОСТЬ").small().strong().color(th().muted));
             let mut vol = self.cfg.volume.unwrap_or(1.0);
             if ui.add(egui::Slider::new(&mut vol, 0.0..=2.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).changed() {
                 sh.set_volume(vol);
@@ -956,13 +1057,20 @@ impl App {
                 self.logout();
             }
         });
-        if restart && self.my_voice.is_some() {
+        if theme_changed {
+            apply_theme(ctx, &self.cfg.theme, self.cfg.accent);
+            save_config(&self.cfg);
+        }
+        if toggle_test || (!open && self.mic_test) {
+            self.set_mic_test(!self.mic_test);
+        }
+        if restart && (self.my_voice.is_some() || self.mic_test) {
             self.audio.start(self.cfg.input.clone(), self.cfg.output.clone());
         }
         if !open {
             self.settings_open = false;
             save_config(&self.cfg);
-        } else if self.my_voice.is_some() {
+        } else if self.my_voice.is_some() || self.mic_test {
             ctx.request_repaint_after(Duration::from_millis(80)); // live mic meter
         }
     }
@@ -983,13 +1091,19 @@ fn fmt_time(ts: i64) -> String {
 }
 
 fn style(ctx: &egui::Context) {
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = BG_MAIN;
-    v.window_fill = BG_SIDE;
-    v.extreme_bg_color = BG_INPUT;
-    v.selection.bg_fill = ACCENT;
+    let t = th();
+    let mut v = if t.light { egui::Visuals::light() } else { egui::Visuals::dark() };
+    v.override_text_color = Some(t.msg);
+    v.widgets.inactive.weak_bg_fill = t.input;
+    v.widgets.inactive.bg_fill = t.input;
+    v.widgets.hovered.weak_bg_fill = t.selected;
+    v.widgets.active.weak_bg_fill = t.selected;
+    v.panel_fill = th().main;
+    v.window_fill = th().side;
+    v.extreme_bg_color = th().input;
+    v.selection.bg_fill = th().accent;
     v.hyperlink_color = Color32::from_rgb(0, 168, 252);
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, Color32::from_rgb(38, 40, 44));
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, t.hover);
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
         s.spacing.item_spacing = Vec2::new(6.0, 4.0);
